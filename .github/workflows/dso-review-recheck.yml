@@ -23,7 +23,7 @@ jobs:
   recheck:
     name: dso-review-recheck
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       actions: write
       checks: read
@@ -68,9 +68,9 @@ jobs:
           fi
 
           find_check() {
-            gh api "repos/${REPO}/commits/${head_sha}/check-runs?per_page=100&filter=all" | jq -r \
+            gh api --paginate "repos/${REPO}/commits/${head_sha}/check-runs?per_page=100&filter=all" | jq -s -r \
               --arg exact "$CHECK_NAME" '
-                [.check_runs // [] | .[] | select(.name == $exact or (.name | endswith(" / dso-review")))]
+                [.[].check_runs // [] | .[] | select(.name == $exact or (.name | endswith(" / dso-review")))]
                 | sort_by(.id) | last | select(. != null)
                 | "\(.status) \(.conclusion // "-") \(.details_url)"
               '
@@ -88,16 +88,19 @@ jobs:
           fi
 
           read -r status conclusion details_url <<<"$found"
-          for _ in 1 2 3 4 5 6; do
+          # Wait up to ~5 minutes for an in-progress check run so a review that
+          # arrived mid-run triggers a fresh evaluation once it completes.
+          for _ in $(seq 1 30); do
             [ "$status" = "completed" ] && break
             sleep 10
             found="$(find_check)"
+            [ -n "$found" ] || break
             read -r status conclusion details_url <<<"$found"
           done
 
           if [ "$status" != "completed" ]; then
-            echo "dso-review check on PR #${pr_num} (${head_sha:0:7}) is still running; it will read the review itself."
-            exit 0
+            echo "::error::dso-review check on PR #${pr_num} (${head_sha:0:7}) did not complete in time to re-run."
+            exit 1
           fi
 
           run_id="$(sed -nE 's#.*/actions/runs/([0-9]+)/job/.*#\1#p' <<<"$details_url")"

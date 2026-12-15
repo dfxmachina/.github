@@ -165,6 +165,7 @@ jobs:
           set -euo pipefail
           python3 - <<'DSO_REVIEW_PYTHON_EOF'
           import base64
+          import difflib
           import json
           import os
           import re
@@ -535,7 +536,11 @@ jobs:
           def parse_template_choice(body: str, template_format: str) -> dict:
               section = extract_security_section(body)
               has_spec_lines = bool(
-                  re.search(r"No DSO review needed|DSO review required", section, re.IGNORECASE)
+                  re.search(
+                      r"^\s*-\s*\[[ xX]\]\s+(No DSO review needed|DSO review required)\b",
+                      section,
+                      re.MULTILINE | re.IGNORECASE,
+                  )
               )
               spec_required = bool(
                   re.search(r"^\s*-\s*\[[xX]\]\s+DSO review required\b", section, re.MULTILINE | re.IGNORECASE)
@@ -643,85 +648,130 @@ jobs:
 
               compiled_auth = [re.compile(p) for p in auth_path_patterns if p.strip()]
 
+              def resolve_changed_lines(patch_str: str, base_text: str, head_text: str, status: str) -> tuple[set[int], set[int]]:
+                  if patch_str:
+                      return parse_patch_lines(patch_str)
+                  # GitHub omits `patch` on very large diffs: compute line diff locally from API contents.
+                  if status == "added":
+                      return set(range(1, len(head_text.splitlines()) + 1)), set()
+                  if status == "removed":
+                      return set(), set(range(1, len(base_text.splitlines()) + 1))
+                  diff_lines = list(
+                      difflib.unified_diff(
+                          base_text.splitlines(),
+                          head_text.splitlines(),
+                          lineterm="",
+                          n=0,
+                      )
+                  )
+                  return parse_patch_lines("\n".join(diff_lines))
+
+              def is_sops_path(path: str) -> bool:
+                  bn = os.path.basename(path)
+                  return bn == ".sops.yaml" or path.endswith(".enc.yaml") or path.endswith(".enc.yml")
+
+              def is_workflow_path(path: str) -> bool:
+                  return path.startswith(".github/workflows/") and path.endswith((".yml", ".yaml"))
+
               for f in files:
                   filename = f.get("filename") or ""
+                  prev_filename = f.get("previous_filename") or ""
+                  base_path = prev_filename if prev_filename else filename
                   status = f.get("status") or "modified"
                   patch = f.get("patch") or ""
                   added_lines, removed_lines = parse_patch_lines(patch)
                   file_removal_only = (status == "removed") or (bool(removed_lines) and not added_lines)
 
-                  # 1. Repository auth/session/data paths (SPEC-0033 Phase 3 / Workflow signals).
+                  # 1. Repository auth/session/data paths (check both new and previous name on renames).
                   for rx in compiled_auth:
                       if rx.search(filename):
                           add_match(filename, "Changes authentication", f"auth_path:{rx.pattern}", file_removal_only)
+                      elif prev_filename and rx.search(prev_filename):
+                          add_match(prev_filename, "Changes authentication", f"auth_path:{rx.pattern}", True)
 
-                  # 2. SOPS / encrypted secret files.
-                  base_name = os.path.basename(filename)
-                  if base_name == ".sops.yaml" or filename.endswith(".enc.yaml") or filename.endswith(".enc.yml"):
-                      add_match(filename, "Widens or weakens secret or key control", base_name, file_removal_only)
+                  # 2. SOPS / encrypted secret files (check both new and previous name on renames).
+                  if is_sops_path(filename):
+                      add_match(filename, "Widens or weakens secret or key control", os.path.basename(filename), file_removal_only)
                       continue
+                  if prev_filename and is_sops_path(prev_filename):
+                      add_match(prev_filename, "Widens or weakens secret or key control", os.path.basename(prev_filename), True)
 
-                  # 3. GitHub Actions OIDC permission `id-token: write`.
-                  if filename.startswith(".github/workflows/") and filename.endswith((".yml", ".yaml")):
+                  # 3. GitHub Actions OIDC permission `id-token: write` (quoted or unquoted) or `permissions: write-all`.
+                  if is_workflow_path(filename) or (prev_filename and is_workflow_path(prev_filename)):
                       head_text = "" if status == "removed" else (fetch_content(filename, "head") or "")
-                      base_text = "" if status == "added" else (fetch_content(filename, "base") or "")
-                      id_token_re = re.compile(r"^\s*id-token\s*:\s*write\b")
-                      head_has = any(
-                          id_token_re.match(ln)
+                      base_text = "" if status == "added" else (fetch_content(base_path, "base") or "")
+                      wf_added, wf_removed = resolve_changed_lines(patch, base_text, head_text, status)
+                      oidc_re = re.compile(
+                          r"""^\s*(id-token\s*:\s*['"]?write['"]?|permissions\s*:\s*['"]?write-all['"]?)\b"""
+                      )
+                      head_hits = [
+                          oidc_re.match(ln).group(1).strip()
                           for idx, ln in enumerate(head_text.splitlines(), start=1)
-                          if idx in added_lines
-                      )
-                      base_has = any(
-                          id_token_re.match(ln)
+                          if idx in wf_added and oidc_re.match(ln)
+                      ]
+                      base_hits = [
+                          oidc_re.match(ln).group(1).strip()
                           for idx, ln in enumerate(base_text.splitlines(), start=1)
-                          if idx in removed_lines
-                      )
-                      if head_has:
-                          add_match(filename, "Changes authentication", "id-token: write", False)
-                      elif base_has:
-                          add_match(filename, "Changes authentication", "id-token: write", True)
+                          if idx in wf_removed and oidc_re.match(ln)
+                      ]
+                      if head_hits:
+                          sig = "permissions: write-all" if any("write-all" in h for h in head_hits) else "id-token: write"
+                          add_match(filename, "Changes authentication", sig, False)
+                      elif base_hits:
+                          sig = "permissions: write-all" if any("write-all" in h for h in base_hits) else "id-token: write"
+                          add_match(base_path if not is_workflow_path(filename) else filename, "Changes authentication", sig, True)
 
                   # 4. security-monitors/ weakening only (new monitor is not a signal).
-                  if filename.startswith("security-monitors/"):
-                      if status == "added":
+                  if filename.startswith("security-monitors/") or prev_filename.startswith("security-monitors/"):
+                      if status == "added" and not prev_filename:
                           continue
-                      if status == "removed":
-                          add_match(filename, "Weakens security tooling", "security-monitors/removed", True)
+                      if status == "removed" or (prev_filename.startswith("security-monitors/") and not filename.startswith("security-monitors/")):
+                          add_match(base_path, "Weakens security tooling", "security-monitors/removed", True)
                           continue
-                      patch_added_text = "\n".join(
-                          ln[1:] for ln in patch.splitlines() if ln.startswith("+") and not ln.startswith("+++")
-                      )
-                      if SECURITY_MONITOR_WEAKEN_RE.search(patch_added_text):
+                      if patch:
+                          sm_added, sm_removed = parse_patch_lines(patch)
+                          added_text = "\n".join(
+                              ln[1:] for ln in patch.splitlines() if ln.startswith("+") and not ln.startswith("+++")
+                          )
+                      else:
+                          head_text = fetch_content(filename, "head") or ""
+                          base_text = fetch_content(base_path, "base") or ""
+                          sm_added, sm_removed = resolve_changed_lines("", base_text, head_text, status)
+                          added_text = "\n".join(
+                              ln for idx, ln in enumerate(head_text.splitlines(), start=1) if idx in sm_added
+                          )
+                      if SECURITY_MONITOR_WEAKEN_RE.search(added_text):
                           add_match(filename, "Weakens security tooling", "security-monitors/weakened", False)
-                      elif removed_lines and not added_lines:
+                      elif sm_removed and not sm_added:
                           add_match(filename, "Weakens security tooling", "security-monitors/narrowed", True)
                       continue
 
                   # 5. Terraform HCL (.tf): enclosing resource/data block match (R5, R11).
-                  if filename.endswith(".tf"):
+                  if filename.endswith(".tf") or prev_filename.endswith(".tf"):
+                      head_text = "" if status == "removed" or not filename.endswith(".tf") else (fetch_content(filename, "head") or "")
+                      base_text = "" if status == "added" or not base_path.endswith(".tf") else (fetch_content(base_path, "base") or "")
+                      tf_added, tf_removed = resolve_changed_lines(patch, base_text, head_text, status)
                       matched_in_head: set[tuple[str, str]] = set()
-                      if status != "removed" and added_lines:
-                          head_text = fetch_content(filename, "head") or ""
+                      if head_text and tf_added:
                           for blk in parse_hcl_top_blocks(head_text):
-                              if any(blk["start"] <= ln <= blk["end"] for ln in added_lines):
+                              if any(blk["start"] <= ln <= blk["end"] for ln in tf_added):
                                   for trig in classify_tf_resource_type(blk["type"]):
                                       sig = f"{blk['kind']}.{blk['type']}"
                                       matched_in_head.add((trig, sig))
                                       add_match(filename, trig, sig, False)
-                      if status != "added" and removed_lines:
-                          base_text = fetch_content(filename, "base") or ""
+                      if base_text and tf_removed:
                           for blk in parse_hcl_top_blocks(base_text):
-                              if any(blk["start"] <= ln <= blk["end"] for ln in removed_lines):
+                              if any(blk["start"] <= ln <= blk["end"] for ln in tf_removed):
                                   for trig in classify_tf_resource_type(blk["type"]):
                                       sig = f"{blk['kind']}.{blk['type']}"
                                       if (trig, sig) not in matched_in_head:
-                                          add_match(filename, trig, sig, True)
+                                          add_match(base_path if not filename.endswith(".tf") else filename, trig, sig, True)
                       continue
 
                   # 6. Terraform env files (*.tfvars.json): JSON key-path diff (R5, R7).
-                  if filename.endswith(".tfvars.json"):
-                      head_raw = "" if status == "removed" else (fetch_content(filename, "head") or "")
-                      base_raw = "" if status == "added" else (fetch_content(filename, "base") or "")
+                  if filename.endswith(".tfvars.json") or prev_filename.endswith(".tfvars.json"):
+                      head_raw = "" if status == "removed" or not filename.endswith(".tfvars.json") else (fetch_content(filename, "head") or "")
+                      base_raw = "" if status == "added" or not base_path.endswith(".tfvars.json") else (fetch_content(base_path, "base") or "")
                       try:
                           head_obj = json.loads(head_raw) if head_raw.strip() else {}
                       except Exception:
@@ -736,19 +786,20 @@ jobs:
                       continue
 
                   # 7. Kubernetes RBAC manifests (.yaml / .yml outside workflows).
-                  if filename.endswith((".yaml", ".yml")):
+                  if filename.endswith((".yaml", ".yml")) or prev_filename.endswith((".yaml", ".yml")):
+                      head_text = "" if status == "removed" or not filename.endswith((".yaml", ".yml")) else (fetch_content(filename, "head") or "")
+                      base_text = "" if status == "added" or not base_path.endswith((".yaml", ".yml")) else (fetch_content(base_path, "base") or "")
+                      k8s_added, k8s_removed = resolve_changed_lines(patch, base_text, head_text, status)
                       matched_rbac: set[str] = set()
-                      if status != "removed" and added_lines:
-                          head_text = fetch_content(filename, "head") or ""
+                      if head_text and k8s_added:
                           for start, end, kind in parse_k8s_rbac_docs(head_text):
-                              if any(start <= ln <= end for ln in added_lines):
+                              if any(start <= ln <= end for ln in k8s_added):
                                   matched_rbac.add(kind)
                                   add_match(filename, "Widens access", f"k8s:{kind}", False)
-                      if status != "added" and removed_lines:
-                          base_text = fetch_content(filename, "base") or ""
+                      if base_text and k8s_removed:
                           for start, end, kind in parse_k8s_rbac_docs(base_text):
-                              if any(start <= ln <= end for ln in removed_lines) and kind not in matched_rbac:
-                                  add_match(filename, "Widens access", f"k8s:{kind}", True)
+                              if any(start <= ln <= end for ln in k8s_removed) and kind not in matched_rbac:
+                                  add_match(base_path if not filename.endswith((".yaml", ".yml")) else filename, "Widens access", f"k8s:{kind}", True)
 
               # 8. Optional Terraform plan artifact matching (R22).
               for plan_name, plan_text in plan_blobs:
@@ -1057,6 +1108,17 @@ jobs:
 
               head_sha = (pr.get("head") or {}).get("sha") or ""
               base_sha = (pr.get("base") or {}).get("sha") or ""
+              # Use the merge-base commit so base file reads match GitHub's PR diff even when main advanced.
+              merge_base_sha = base_sha
+              if base_sha and head_sha:
+                  try:
+                      cmp_data, _ = gh.request("GET", f"repos/{repo}/compare/{base_sha}...{head_sha}")
+                      mb = ((cmp_data or {}).get("merge_base_commit") or {}).get("sha")
+                      if mb:
+                          merge_base_sha = mb
+                  except Exception:
+                      merge_base_sha = base_sha
+
               files = gh.paginate(f"repos/{repo}/pulls/{pr_num}/files")
               reviews = gh.paginate(f"repos/{repo}/pulls/{pr_num}/reviews")
               team_resp = gh.paginate(f"orgs/{org}/teams/{reviewer_team}/members")
@@ -1065,7 +1127,7 @@ jobs:
               content_cache: dict[tuple[str, str], str] = {}
 
               def api_fetch(path: str, which: str) -> str:
-                  ref = head_sha if which == "head" else base_sha
+                  ref = head_sha if which == "head" else merge_base_sha
                   key = (path, ref)
                   if key not in content_cache:
                       content_cache[key] = gh.get_file_content(repo, path, ref)
@@ -1099,14 +1161,20 @@ jobs:
                   print(f"  match: template={res['template']['effective_format']}")
 
               existing_comments = gh.paginate(f"repos/{repo}/issues/{pr_num}/comments")
+              # Only reuse a bot-authored comment so a user quoting COMMENT_MARKER cannot hijack updates.
               sticky = next(
-                  (c for c in existing_comments if COMMENT_MARKER in (c.get("body") or "")),
+                  (
+                      c
+                      for c in existing_comments
+                      if COMMENT_MARKER in (c.get("body") or "")
+                      and ((c.get("user") or {}).get("type") == "Bot")
+                  ),
                   None,
               )
 
+              existing_labels = {lb.get("name") for lb in (pr.get("labels") or [])}
               if res["flagged"]:
                   # 1. Label
-                  existing_labels = {lb.get("name") for lb in (pr.get("labels") or [])}
                   if label and label not in existing_labels:
                       gh.request("POST", f"repos/{repo}/issues/{pr_num}/labels", {"labels": [label]})
 
@@ -1124,8 +1192,15 @@ jobs:
                       gh.request("PATCH", f"repos/{repo}/issues/comments/{sticky['id']}", {"body": res["comment"]})
                   else:
                       gh.request("POST", f"repos/{repo}/issues/{pr_num}/comments", {"body": res["comment"]})
-              elif sticky:
-                  gh.request("PATCH", f"repos/{repo}/issues/comments/{sticky['id']}", {"body": res["comment"]})
+              else:
+                  if label and label in existing_labels:
+                      try:
+                          gh.request("DELETE", f"repos/{repo}/issues/{pr_num}/labels/{urllib.parse.quote(label, safe='')}")
+                      except urllib.error.HTTPError as exc:
+                          if exc.code != 404:
+                              raise
+                  if sticky:
+                      gh.request("PATCH", f"repos/{repo}/issues/comments/{sticky['id']}", {"body": res["comment"]})
 
               summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
               if summary_path:

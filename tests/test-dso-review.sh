@@ -463,5 +463,71 @@ rc, res = run_case(
 assert rc == 1 and res["flagged"] is True and res["warn_mismatch"] is True
 print("PASS: template stopgap (spec0033, legacy, auto) + app-repo auth_paths")
 
+# 11. Regression tests: missing patch fallback, renamed sensitive files, quoted id-token, write-all, auto prose guard.
+rc, res = run_case(
+    "missing_patch_fallback",
+    {
+        "mode": "diff",
+        "enforce": True,
+        "pr": base_pr(),
+        "files": [{"filename": "shared/iam.tf", "status": "modified"}],  # patch omitted (large diff)
+        "base_files": {"shared/iam.tf": 'data "aws_iam_policy_document" "app" {\n  statement {\n    actions = ["s3:GetObject"]\n  }\n}\n'},
+        "head_files": {"shared/iam.tf": 'data "aws_iam_policy_document" "app" {\n  statement {\n    actions = ["s3:GetObject", "s3:PutObject"]\n  }\n}\n'},
+        "team_members": TEAM,
+    },
+)
+assert rc == 1 and res["flagged"] is True
+
+rc, res = run_case(
+    "renamed_sops_and_auth",
+    {
+        "mode": "diff",
+        "enforce": True,
+        "auth_paths": "^src/auth/",
+        "pr": base_pr(),
+        "files": [
+            {"filename": "docs/moved.yaml", "previous_filename": "shared/secrets/app.enc.yaml", "status": "renamed"},
+            {"filename": "src/other/file.ts", "previous_filename": "src/auth/login.ts", "status": "renamed"},
+        ],
+        "team_members": TEAM,
+    },
+)
+assert rc == 1 and res["flagged"] is True
+assert any(m["file"] == "shared/secrets/app.enc.yaml" for m in res["matches"])
+assert any(m["file"] == "src/auth/login.ts" for m in res["matches"])
+
+rc, res = run_case(
+    "workflow_quoted_and_write_all",
+    {
+        "mode": "diff",
+        "enforce": False,
+        "pr": base_pr(),
+        "files": [
+            {"filename": ".github/workflows/a.yml", "status": "added"},
+            {"filename": ".github/workflows/b.yml", "status": "added"},
+        ],
+        "head_files": {
+            ".github/workflows/a.yml": 'permissions:\n  id-token: "write"\n',
+            ".github/workflows/b.yml": "permissions: write-all\n",
+        },
+        "team_members": TEAM,
+    },
+)
+assert res["flagged"] is True
+sigs = {m["signal"] for m in res["matches"]}
+assert "id-token: write" in sigs and "permissions: write-all" in sigs
+
+legacy_with_prose = (
+    "## Security Impact Review\n"
+    "- [x] Authentication / authorization\n"
+    "**Conclusion:** I thought No DSO review needed but checking auth box.\n"
+)
+rc, res = run_case(
+    "auto_ignores_prose",
+    {"mode": "template", "template_format": "auto", "enforce": True, "pr": base_pr(body=legacy_with_prose), "team_members": TEAM},
+)
+assert rc == 1 and res["flagged"] is True and res["template"]["effective_format"] == "legacy"
+print("PASS: missing patch fallback, renamed files, quoted id-token, write-all, auto prose guard")
+
 print("ALL DSO REVIEW TESTS PASSED")
 PYEOF
