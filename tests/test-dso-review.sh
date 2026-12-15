@@ -529,5 +529,23 @@ rc, res = run_case(
 assert rc == 1 and res["flagged"] is True and res["template"]["effective_format"] == "legacy"
 print("PASS: missing patch fallback, renamed files, quoted id-token, write-all, auto prose guard")
 
+# 12. Parser parity with pr-template-check (#6): ### subheading inside ## section, ### heading, 2-space bullet.
+sub_body = (
+    "## Security Impact Review\n"
+    "### Choice\n"
+    "- [x] DSO review required. Trigger(s): widens access\n"
+    "## Rollback Approach\n"
+    "Revert.\n"
+)
+h3_body = "### Security Impact Review\n- [x] DSO review required. Trigger(s): widens access\n"
+two_sp_body = "## Security Impact Review\n-  [x] DSO review required. Trigger(s): widens access\n"
+for cname, cbody in [("sub_h3", sub_body), ("heading_h3", h3_body), ("two_spaces", two_sp_body)]:
+    rc, res = run_case(
+        f"parity_{cname}",
+        {"mode": "template", "template_format": "auto", "enforce": True, "pr": base_pr(body=cbody), "team_members": TEAM},
+    )
+    assert rc == 1 and res["flagged"] is True and res["template_flagged"] is True, f"parity failed for {cname}"
+print("PASS: section and bullet parser parity with pr-template-check (#6)")
+
 print("ALL DSO REVIEW TESTS PASSED")
 PYEOF

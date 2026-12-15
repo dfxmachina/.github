@@ -521,15 +521,19 @@ jobs:
               cleaned = strip_comments_and_fences(body or "")
               out = []
               grab = False
-              heading_re = re.compile(r"^#{2,3}\s+Security Impact Review\b", re.IGNORECASE)
-              any_heading_re = re.compile(r"^#{2,3}\s+")
+              sec_level = 0
+              heading_re = re.compile(r"^(#{2,3})[ \t]+Security Impact Review\b", re.IGNORECASE)
+              any_heading_re = re.compile(r"^(#{1,6})[ \t]+")
               for ln in cleaned.splitlines():
-                  if heading_re.match(ln):
+                  hm = heading_re.match(ln)
+                  if hm and not grab:
                       grab = True
+                      sec_level = len(hm.group(1))
                       continue
-                  if grab and any_heading_re.match(ln):
-                      break
                   if grab:
+                      ah = any_heading_re.match(ln)
+                      if ah and len(ah.group(1)) <= sec_level:
+                          break
                       out.append(ln)
               return "\n".join(out)
 
@@ -538,19 +542,27 @@ jobs:
               section = extract_security_section(body)
               has_spec_lines = bool(
                   re.search(
-                      r"^\s*-\s*\[[ xX]\]\s+(No DSO review needed|DSO review required)\b",
+                      r"^[ \t]*-[ \t]{1,4}\[[ xX]\][ \t]+(No DSO review needed|DSO review required)\b",
                       section,
                       re.MULTILINE | re.IGNORECASE,
                   )
               )
               spec_required = bool(
-                  re.search(r"^\s*-\s*\[[xX]\]\s+DSO review required\b", section, re.MULTILINE | re.IGNORECASE)
+                  re.search(
+                      r"^[ \t]*-[ \t]{1,4}\[[xX]\][ \t]+DSO review required\b",
+                      section,
+                      re.MULTILINE | re.IGNORECASE,
+                  )
               )
               spec_none = bool(
-                  re.search(r"^\s*-\s*\[[xX]\]\s+No DSO review needed\b", section, re.MULTILINE | re.IGNORECASE)
+                  re.search(
+                      r"^[ \t]*-[ \t]{1,4}\[[xX]\][ \t]+No DSO review needed\b",
+                      section,
+                      re.MULTILINE | re.IGNORECASE,
+                  )
               )
               legacy_any = bool(
-                  re.search(r"^\s*-\s*\[[xX]\]\s+", section, re.MULTILINE)
+                  re.search(r"^[ \t]*-[ \t]{1,4}\[[xX]\][ \t]+", section, re.MULTILINE)
               )
 
               effective_format = template_format
