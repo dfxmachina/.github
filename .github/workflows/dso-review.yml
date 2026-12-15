@@ -72,6 +72,13 @@ on:
         required: false
         type: string
         default: ""
+    secrets:
+      DSO_REVIEW_APP_ID:
+        description: "App ID of the dedicated dso-review GitHub App (from the dso-review environment)"
+        required: true
+      DSO_REVIEW_APP_PRIVATE_KEY:
+        description: "Private key of the dedicated dso-review GitHub App (from the dso-review environment)"
+        required: true
 
 permissions: {}
 

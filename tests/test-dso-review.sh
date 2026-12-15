@@ -51,6 +51,11 @@ recheck = open(sys.argv[2], encoding="utf-8").read()
 assert "actions/checkout" not in wf, "R17 violated: dso-review.yml must not check out PR code"
 assert "actions/create-github-app-token@" in wf, "R12 violated: must pin create-github-app-token"
 assert "DSO_REVIEW_APP_ID" in wf and "DSO_REVIEW_APP_PRIVATE_KEY" in wf, "R13 violated: app secrets required"
+import yaml
+wf_doc = yaml.safe_load(wf)
+wc_secrets = ((wf_doc.get(True) or wf_doc.get("on") or {}).get("workflow_call") or {}).get("secrets") or {}
+assert wc_secrets.get("DSO_REVIEW_APP_ID", {}).get("required") is True, "workflow_call must require DSO_REVIEW_APP_ID"
+assert wc_secrets.get("DSO_REVIEW_APP_PRIVATE_KEY", {}).get("required") is True, "workflow_call must require DSO_REVIEW_APP_PRIVATE_KEY"
 assert "permission-pull-requests: write" in wf, "R16 violated"
 assert "permission-contents: read" in wf, "R16 violated"
 assert "permission-metadata: read" in wf, "R16 violated"

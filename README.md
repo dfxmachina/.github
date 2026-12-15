@@ -28,19 +28,22 @@ Each opted-in repository needs:
    * Metadata: Read-only
    * Organization members: Read-only
 3. A repository environment named `dso-review` restricted to the default branch, with secrets `DSO_REVIEW_APP_ID` and `DSO_REVIEW_APP_PRIVATE_KEY`.
-4. Three caller files in the repository:
-   * `.github/workflows/dso-review.yml` on `pull_request_target` (`opened`, `edited`, `reopened`, `synchronize`, `ready_for_review`), job id `dso-review`, `secrets: inherit`.
+4. Three caller files in the repository (always pin `uses:` to the full release commit SHA with `# vX.Y.Z`, and pass only the two `dso-review` secrets explicitly instead of `secrets: inherit`):
+   * `.github/workflows/dso-review.yml` on `pull_request_target` (`opened`, `edited`, `reopened`, `synchronize`, `ready_for_review`), job id `dso-review`, passing `DSO_REVIEW_APP_ID` and `DSO_REVIEW_APP_PRIVATE_KEY` explicitly.
    * `.github/workflows/dso-review-trigger.yml` on `pull_request_review` (`submitted`, `dismissed`) with `permissions: {}` and no secrets.
-   * `.github/workflows/dso-review-recheck.yml` on `workflow_run` for `"DSO review trigger"` (`completed`).
-5. When enforcing merges, add `dso-review / dso-review` as a required status check in the Organization Ruleset for the target repositories.
+   * `.github/workflows/dso-review-recheck.yml` on `workflow_run` for `"DSO review trigger"` (`completed`), with `if: github.event.workflow_run.event == 'pull_request_review'` on the `recheck` job.
+5. Add a tag protection ruleset on `dfxmachina/.github` blocking update and deletion of `v*` tags.
+6. When enforcing merges, add `dso-review / dso-review` as a required status check (or enforce via an Organization Ruleset Required Workflow so a PR branch cannot spoof the check name) for the target repositories.
 
 **Terraform repository (Phase 1 advisory diff mode):**
 
 ```yaml
 jobs:
   dso-review:
-    uses: dfxmachina/.github/.github/workflows/dso-review.yml@v1.1.0
-    secrets: inherit
+    uses: dfxmachina/.github/.github/workflows/dso-review.yml@<release-commit-sha> # v1.1.0
+    secrets:
+      DSO_REVIEW_APP_ID: ${{ secrets.DSO_REVIEW_APP_ID }}
+      DSO_REVIEW_APP_PRIVATE_KEY: ${{ secrets.DSO_REVIEW_APP_PRIVATE_KEY }}
     with:
       mode: diff
       enforce: false
@@ -51,8 +54,10 @@ jobs:
 ```yaml
 jobs:
   dso-review:
-    uses: dfxmachina/.github/.github/workflows/dso-review.yml@v1.1.0
-    secrets: inherit
+    uses: dfxmachina/.github/.github/workflows/dso-review.yml@<release-commit-sha> # v1.1.0
+    secrets:
+      DSO_REVIEW_APP_ID: ${{ secrets.DSO_REVIEW_APP_ID }}
+      DSO_REVIEW_APP_PRIVATE_KEY: ${{ secrets.DSO_REVIEW_APP_PRIVATE_KEY }}
     with:
       mode: template
       template_format: auto
