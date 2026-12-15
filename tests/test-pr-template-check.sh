@@ -128,7 +128,58 @@ run_case "invalid_fenced_choice" 1 "${BASE_HEAD}
 # 12. Unfilled org template itself must fail (blank Jira, Risk Rank, Security choice)
 run_case "invalid_unfilled_template" 1 "$(cat "$TEMPLATE")"
 
-# 13. Verify template contains SPEC-0033 R1/R2 required headings and rules
+# 13. Invalid (Finding 1): non-answers (none, N/A, em dash, n/a) must fail
+EM_DASH="$(printf '\xe2\x80\x94')"
+run_case "invalid_dso_req_none" 1 "${BASE_HEAD}
+
+## Security Impact Review
+- [x] DSO review required. Trigger(s): none"
+
+run_case "invalid_dso_req_na" 1 "${BASE_HEAD}
+
+## Security Impact Review
+- [x] DSO review required. Trigger(s): N/A"
+
+run_case "invalid_dso_req_em_dash" 1 "${BASE_HEAD}
+
+## Security Impact Review
+- [x] DSO review required. Trigger(s): ${EM_DASH}"
+
+run_case "invalid_no_dso_na" 1 "${BASE_HEAD}
+
+## Security Impact Review
+- [x] No DSO review needed. Exclusion that applies, or \"no trigger applies\": n/a"
+
+# 14. Parity with #5 (Finding 2): ### subheading inside ##, ### heading, 2 spaces after -
+run_case "valid_h3_subheading_inside_h2" 0 "${BASE_HEAD}
+
+## Security Impact Review
+### Choice
+- [x] DSO review required. Trigger(s): widens access"
+
+run_case "valid_h3_security_heading" 0 "${BASE_HEAD}
+
+### Security Impact Review
+- [x] DSO review required. Trigger(s): widens access"
+
+run_case "valid_two_spaces_after_bullet" 0 "${BASE_HEAD}
+
+## Security Impact Review
+-  [x] DSO review required. Trigger(s): widens access"
+
+# 15. Wrong-level heading (####) must fail
+run_case "invalid_h4_security_heading" 1 "${BASE_HEAD}
+
+#### Security Impact Review
+- [x] No DSO review needed. Exclusion that applies, or \"no trigger applies\": no trigger applies"
+
+# 16. CRLF line endings (valid and invalid)
+CRLF_VALID="$(printf '## Jira Ticket\r\nLinked work item: INS-4925\r\n\r\n## Risk Rank\r\n- [x] Minimal risk\r\n\r\n## Security Impact Review\r\n- [x] No DSO review needed. Exclusion that applies, or "no trigger applies": no trigger applies\r\n')"
+CRLF_INVALID="$(printf '## Jira Ticket\r\nLinked work item: INS-4925\r\n\r\n## Risk Rank\r\n- [x] Minimal risk\r\n\r\n## Security Impact Review\r\n- [x] DSO review required. Trigger(s): ___\r\n')"
+run_case "valid_crlf_no_dso" 0 "$CRLF_VALID"
+run_case "invalid_crlf_dso_placeholder" 1 "$CRLF_INVALID"
+
+# 17. Verify template contains SPEC-0033 R1/R2 required headings and rules
 python3 - "$TEMPLATE" <<'PYEOF'
 import sys
 txt = open(sys.argv[1], encoding="utf-8").read()

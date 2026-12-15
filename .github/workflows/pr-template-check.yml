@@ -1,9 +1,9 @@
 name: PR Template Check
 
 # Enforces the PR description template (.github/pull_request_template.md), which is
-# aligned to the change-management policy. Hard-fails when a required
-# section is missing; posts a non-blocking advisory when security-impact areas are
-# flagged so a security review is not silently skipped.
+# aligned to the change-management policy. Hard-fails when a required section or
+# valid Security Impact Review choice (SPEC-0033 R3/R4) is missing; posts a
+# non-blocking advisory note when "DSO review required" is selected.
 #
 # To actually gate merges, add the "validate" job below as a required status check
 # in the repo's branch-protection rules for master.
@@ -221,23 +221,56 @@ jobs:
           #    exactly one choice:
           #      - "No DSO review needed" naming the exclusion or "no trigger applies"
           #      - "DSO review required" naming at least one trigger
-          #    Placeholder values such as "___" or blank lines fail the check.
+          #    Matches `## Security Impact Review` or `### Security Impact Review`
+          #    and ends at the next heading of the same or higher level, matching
+          #    dso-review.yml. Blank, non-letter, and placeholder values fail.
           # ---------------------------------------------------------------------
-          get_section "Security Impact Review"
+          SECTION_COUNT="$(awk '
+            {
+              sub(/\r$/, "")
+              if (tolower($0) ~ /^###?[ \t]+security impact review([ \t]|$)/) c++
+            }
+            END { print c + 0 }
+          ' <<< "$body")"
+          SECTION="$(awk '
+            {
+              line = $0
+              sub(/\r$/, "", line)
+              if (grab) {
+                if (line ~ /^#+[ \t]+/) {
+                  match(line, /^#+/)
+                  if (RLENGTH <= 6 && RLENGTH <= sec_level) {
+                    grab = 0
+                    next
+                  }
+                }
+                print line
+                next
+              }
+              if (!seen && tolower(line) ~ /^###?[ \t]+security impact review([ \t]|$)/) {
+                match(line, /^#+/)
+                sec_level = RLENGTH
+                grab = 1
+                seen = 1
+                next
+              }
+            }
+          ' <<< "$body")"
+
           if [[ "$SECTION_COUNT" -gt 1 ]]; then
-            errors+=("**Duplicate \`## Security Impact Review\` heading.** Remove any pasted or example copy so only the real section remains.")
+            errors+=("**Duplicate \`Security Impact Review\` heading.** Remove any pasted or example copy so only the real section remains.")
           else
-            no_dso_line="$(grep -iE '^[[:space:]]*-[[:space:]]\[x\][[:space:]]+No DSO review needed' <<< "$SECTION" | head -n 1 || true)"
-            req_dso_line="$(grep -iE '^[[:space:]]*-[[:space:]]\[x\][[:space:]]+DSO review required' <<< "$SECTION" | head -n 1 || true)"
+            no_dso_line="$(grep -iE '^[[:space:]]*-[[:space:]]{1,4}\[x\][[:space:]]+No DSO review needed' <<< "$SECTION" | head -n 1 || true)"
+            req_dso_line="$(grep -iE '^[[:space:]]*-[[:space:]]{1,4}\[x\][[:space:]]+DSO review required' <<< "$SECTION" | head -n 1 || true)"
 
             is_filled_field() {
               local line="$1" val
               [[ "$line" == *:* ]] || return 1
               val="${line#*:}"
-              val="$(sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' <<< "$val")"
+              val="$(sed -E 's/^[[:space:]]+//; s/[[:space:][:punct:]]+$//' <<< "$val")"
               [[ -n "$val" ]] || return 1
-              # Reject unfilled template placeholders like "___", "...", "-", "TBD", "TODO".
-              if grep -qiE '^([_.-]+|tbd|todo)$' <<< "$val"; then
+              [[ "$val" =~ [A-Za-z] ]] || return 1
+              if grep -qiE '^(none|n/?a|na|no|nil|tbd|todo)$' <<< "$val"; then
                 return 1
               fi
               return 0
