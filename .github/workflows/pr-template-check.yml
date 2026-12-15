@@ -1,9 +1,9 @@
 name: PR Template Check
 
 # Enforces the PR description template (.github/pull_request_template.md), which is
-# aligned to the change-management policy. Hard-fails when a required
-# section is missing; posts a non-blocking advisory when security-impact areas are
-# flagged so a security review is not silently skipped.
+# aligned to the change-management policy. Hard-fails when a required section or
+# valid Security Impact Review choice (SPEC-0033 R3/R4) is missing; posts a
+# non-blocking advisory note when "DSO review required" is selected.
 #
 # To actually gate merges, add the "validate" job below as a required status check
 # in the repo's branch-protection rules for master.
@@ -217,12 +217,80 @@ jobs:
           fi
 
           # ---------------------------------------------------------------------
-          # Advisory (non-blocking): flag security-impact areas so a security review
-          # per the change-management policy is not silently skipped.
+          # 4. Security Impact Review (SPEC-0033 R3 & R4) — the author must pick
+          #    exactly one choice:
+          #      - "No DSO review needed" naming the exclusion or "no trigger applies"
+          #      - "DSO review required" naming at least one trigger
+          #    Matches `## Security Impact Review` or `### Security Impact Review`
+          #    and ends at the next heading of the same or higher level, matching
+          #    dso-review.yml. Blank, non-letter, and placeholder values fail.
           # ---------------------------------------------------------------------
-          get_section "Security Impact Review"
-          if grep -qiE '^[[:space:]]*-[[:space:]]\[x\]' <<< "$SECTION"; then
-            notes+=("One or more **Security Impact Review** areas are flagged — ensure a security review happens before merge (change-management policy).")
+          SECTION_COUNT="$(awk '
+            {
+              sub(/\r$/, "")
+              if (tolower($0) ~ /^###?[ \t]+security impact review([ \t]|$)/) c++
+            }
+            END { print c + 0 }
+          ' <<< "$body")"
+          SECTION="$(awk '
+            {
+              line = $0
+              sub(/\r$/, "", line)
+              if (grab) {
+                if (line ~ /^#+[ \t]+/) {
+                  match(line, /^#+/)
+                  if (RLENGTH <= 6 && RLENGTH <= sec_level) {
+                    grab = 0
+                    next
+                  }
+                }
+                print line
+                next
+              }
+              if (!seen && tolower(line) ~ /^###?[ \t]+security impact review([ \t]|$)/) {
+                match(line, /^#+/)
+                sec_level = RLENGTH
+                grab = 1
+                seen = 1
+                next
+              }
+            }
+          ' <<< "$body")"
+
+          if [[ "$SECTION_COUNT" -gt 1 ]]; then
+            errors+=("**Duplicate \`Security Impact Review\` heading.** Remove any pasted or example copy so only the real section remains.")
+          else
+            no_dso_line="$(grep -iE '^[[:space:]]*-[[:space:]]{1,4}\[x\][[:space:]]+No DSO review needed' <<< "$SECTION" | head -n 1 || true)"
+            req_dso_line="$(grep -iE '^[[:space:]]*-[[:space:]]{1,4}\[x\][[:space:]]+DSO review required' <<< "$SECTION" | head -n 1 || true)"
+
+            is_filled_field() {
+              local line="$1" val
+              [[ "$line" == *:* ]] || return 1
+              val="${line#*:}"
+              val="$(sed -E 's/^[[:space:]]+//; s/[[:space:][:punct:]]+$//' <<< "$val")"
+              [[ -n "$val" ]] || return 1
+              [[ "$val" =~ [A-Za-z] ]] || return 1
+              if grep -qiE '^(none|n/?a|na|no|nil|tbd|todo)$' <<< "$val"; then
+                return 1
+              fi
+              return 0
+            }
+
+            if [[ -n "$no_dso_line" && -n "$req_dso_line" ]]; then
+              errors+=("**Two Security Impact Review choices selected.** Under **Security Impact Review**, check exactly one choice: \`No DSO review needed\` or \`DSO review required\`, not both.")
+            elif [[ -z "$no_dso_line" && -z "$req_dso_line" ]]; then
+              errors+=("**No Security Impact Review choice selected.** Under **Security Impact Review**, check exactly one choice: \`- [x] No DSO review needed. ...\` or \`- [x] DSO review required. ...\`.")
+            elif [[ -n "$no_dso_line" ]]; then
+              if ! is_filled_field "$no_dso_line"; then
+                errors+=("**Missing Security Impact Review exclusion.** You selected \`No DSO review needed\`; name the exclusion that applies or write \`no trigger applies\` after the colon (replace \`___\`).")
+              fi
+            else
+              if ! is_filled_field "$req_dso_line"; then
+                errors+=("**Missing Security Impact Review trigger.** You selected \`DSO review required\`; name at least one trigger after \`Trigger(s):\` (replace \`___\`).")
+              else
+                notes+=("**DSO review required** is selected. Ensure an approving review from \`@dfxmachina/dso-reviewers\` on the head commit before merge (change-management policy).")
+              fi
+            fi
           fi
 
           # ---------------------------------------------------------------------
