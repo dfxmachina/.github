@@ -735,5 +735,91 @@ assert res["flagged"] is True
 assert "\n### DSO Review: approved" not in res["comment"], "Markdown heading injection not escaped!"
 print("PASS: cold-review hardening (fail-closed, unquoted HCL, tf.json, YAML OIDC, K8s RBAC, 3000-cap, identitystore, rename, escaping)")
 
+# 14. Re-review hardening tests (Terraform forms, cross-type renames, YAML alias bomb).
+
+# 14a. Terraform forms: .tf.json array at type level, duplicate JSON keys, HCL inline /* */ comment in header.
+rc, res = run_case(
+    "tf_json_array_and_hcl_comment",
+    {
+        "mode": "diff",
+        "enforce": False,
+        "pr": base_pr(),
+        "files": [
+            {"filename": "m/arr.tf.json", "status": "added"},
+            {"filename": "m/dup.tf.json", "status": "added"},
+            {"filename": "m/comment.tf", "status": "added"},
+        ],
+        "head_files": {
+            "m/arr.tf.json": json.dumps({"resource": {"aws_iam_user": [{"x": {"name": "x"}}]}}),
+            "m/dup.tf.json": '{"resource": {"aws_iam_user": {"x": {}}}, "resource": {"null_resource": {"n": {}}}}',
+            "m/comment.tf": 'resource /* c */ "aws_iam_user" "x" {\n  name = "x"\n}\n',
+        },
+        "team_members": TEAM,
+    },
+)
+sigs = {(m["file"], m["signal"]) for m in res["matches"]}
+assert ("m/arr.tf.json", "resource.aws_iam_user") in sigs
+assert ("m/dup.tf.json", "unparseable-tf-json") in sigs
+assert ("m/comment.tf", "resource.aws_iam_user") in sigs
+
+# 14b. Cross-type renames: workflow->k8s, tf.json->tf, security-monitors->tf.
+rc, res = run_case(
+    "cross_type_renames",
+    {
+        "mode": "diff",
+        "enforce": False,
+        "pr": base_pr(),
+        "files": [
+            {"filename": "k8s/x.yaml", "previous_filename": ".github/workflows/x.yml", "status": "renamed"},
+            {"filename": "m/x.tf", "previous_filename": "m/x.tf.json", "status": "renamed"},
+            {"filename": "m/iam.tf", "previous_filename": "security-monitors/iam.tf", "status": "renamed"},
+        ],
+        "base_files": {
+            ".github/workflows/x.yml": "name: x\non: push\njobs: {}\n",
+            "m/x.tf.json": json.dumps({"resource": {"null_resource": {"n": {}}}}),
+            "security-monitors/iam.tf": 'resource "aws_iam_user" "x" {\n  name = "x"\n}\n',
+        },
+        "head_files": {
+            "k8s/x.yaml": "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: x\n",
+            "m/x.tf": 'resource "aws_iam_user" "x" {\n  name = "x"\n}\n',
+            "m/iam.tf": 'resource "aws_iam_user" "x" {\n  name = "x"\n}\n',
+        },
+        "team_members": TEAM,
+    },
+)
+sigs = {(m["file"], m["signal"]) for m in res["matches"]}
+assert ("k8s/x.yaml", "k8s:ClusterRoleBinding") in sigs
+assert ("m/x.tf", "resource.aws_iam_user") in sigs
+assert ("m/iam.tf", "resource.aws_iam_user") in sigs
+assert ("security-monitors/iam.tf", "security-monitors/removed") in sigs
+assert res["removal_only"] is False
+
+# 14c. YAML alias bomb (9 levels x 9 aliases) completes fast via fallback and flags k8s:Role.
+bomb_lines = [
+    "apiVersion: rbac.authorization.k8s.io/v1",
+    "kind: Role",
+    "metadata:",
+    "  name: bomb",
+    "  annotations:",
+    "    a0: &a0 [x, x, x, x, x, x, x, x, x]",
+]
+for lvl in range(1, 10):
+    prev = f"*a{lvl - 1}"
+    bomb_lines.append(f"    a{lvl}: &a{lvl} [{', '.join([prev] * 9)}]")
+rc, res = run_case(
+    "yaml_alias_bomb",
+    {
+        "mode": "diff",
+        "enforce": False,
+        "pr": base_pr(),
+        "files": [{"filename": "k8s/bomb.yaml", "status": "added"}],
+        "head_files": {"k8s/bomb.yaml": "\n".join(bomb_lines) + "\n"},
+        "team_members": TEAM,
+    },
+)
+assert res["flagged"] is True
+assert any(m["signal"] == "k8s:Role" for m in res["matches"])
+print("PASS: re-review hardening (tf.json array/dup-key, HCL comment, cross-type renames, YAML alias bomb)")
+
 print("ALL DSO REVIEW TESTS PASSED")
 PYEOF

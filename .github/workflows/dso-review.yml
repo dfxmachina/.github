@@ -177,10 +177,20 @@ jobs:
           import os
           import re
           import sys
+          import time
           import urllib.error
           import urllib.parse
           import urllib.request
           import yaml
+
+
+          class NoAliasSafeLoader(yaml.SafeLoader):
+              def compose_node(self, parent, index):
+                  if isinstance(self.peek_event(), yaml.AliasEvent):
+                      raise yaml.constructor.ConstructorError(
+                          None, None, "YAML aliases are not allowed", self.peek_event().start_mark
+                      )
+                  return super().compose_node(parent, index)
 
           COMMENT_MARKER = "<!-- dso-review-bot -->"
 
@@ -374,7 +384,8 @@ jobs:
                       continue
 
                   if depth == 0 and not in_block_comment:
-                      hm = header_re.match(line)
+                      header_line = re.sub(r"/\*.*?\*/", " ", line)
+                      hm = header_re.match(header_line)
                       if hm:
                           current = {
                               "kind": hm.group(1),
@@ -502,23 +513,40 @@ jobs:
           K8S_RBAC_KINDS = {"Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding"}
 
 
+          def load_json_no_duplicates(raw: str):
+              """Parse JSON rejecting any duplicate object key."""
+              def _no_dups(pairs):
+                  obj = {}
+                  for k, v in pairs:
+                      if k in obj:
+                          raise ValueError(f"duplicate JSON key: {k}")
+                      obj[k] = v
+                  return obj
+
+              return json.loads(raw, object_pairs_hook=_no_dups)
+
+
           def extract_tf_json_blocks(obj) -> dict[tuple[str, str, str], str]:
               """Extract (kind, rtype, name) -> canonical JSON string from *.tf.json."""
-              out: dict[tuple[str, str, str], str] = {}
+              out: dict[tuple[str, str, str], list] = {}
               if not isinstance(obj, dict):
-                  return out
+                  return {}
+
+              def _as_dict_list(val):
+                  if isinstance(val, dict):
+                      return [val]
+                  if isinstance(val, list):
+                      return [x for x in val if isinstance(x, dict)]
+                  return []
+
               for kind in ("resource", "data"):
-                  section = obj.get(kind)
-                  entries = section if isinstance(section, list) else ([section] if isinstance(section, dict) else [])
-                  for entry in entries:
-                      if not isinstance(entry, dict):
-                          continue
-                      for rtype, named in entry.items():
-                          if not isinstance(named, dict):
-                              continue
-                          for rname, body in named.items():
-                              out[(kind, str(rtype), str(rname))] = json.dumps(body, sort_keys=True)
-              return out
+                  for entry in _as_dict_list(obj.get(kind)):
+                      for rtype, type_val in entry.items():
+                          for named_map in _as_dict_list(type_val):
+                              for rname, body in named_map.items():
+                                  key = (kind, str(rtype), str(rname))
+                                  out.setdefault(key, []).append(body)
+              return {k: json.dumps(v, sort_keys=True) for k, v in out.items()}
 
 
           def extract_workflow_oidc_perms(content: str) -> set[tuple[str, str]] | None:
@@ -526,7 +554,7 @@ jobs:
               if not content.strip():
                   return set()
               try:
-                  doc = yaml.safe_load(content)
+                  doc = yaml.load(content, Loader=NoAliasSafeLoader)
               except Exception:
                   return None
               if doc is None:
@@ -569,11 +597,11 @@ jobs:
 
 
           def parse_k8s_rbac_yaml_objects(content: str) -> list[tuple[str, str]] | None:
-              """Parse multi-doc YAML with yaml.safe_load_all; return None if YAML cannot be parsed (e.g. Helm)."""
+              """Parse multi-doc YAML without aliases; return None on parse error or aliases (Helm/alias fallback)."""
               if not content.strip():
                   return []
               try:
-                  docs = list(yaml.safe_load_all(content))
+                  docs = list(yaml.load_all(content, Loader=NoAliasSafeLoader))
               except Exception:
                   return None
               out: list[tuple[str, str]] = []
@@ -827,130 +855,164 @@ jobs:
                       base_text = "" if (status == "added" or not is_workflow_path(base_path)) else fetch_content(base_path, "base")
                       if head_text is None or base_text is None:
                           add_match(filename, "Manual DSO review required", "content-unavailable", False)
-                          continue
-                      head_oidc = extract_workflow_oidc_perms(head_text)
-                      base_oidc = extract_workflow_oidc_perms(base_text)
-                      if head_oidc is None or base_oidc is None:
-                          add_match(filename, "Manual DSO review required", "unparseable-workflow", False)
-                          continue
-                      added_oidc = head_oidc - base_oidc
-                      removed_oidc = base_oidc - head_oidc
-                      for _, sig in sorted(added_oidc):
-                          add_match(filename, "Changes authentication", sig, False)
-                      for _, sig in sorted(removed_oidc):
-                          if not any(s == sig for _, s in added_oidc):
-                              add_match(base_path if not is_workflow_path(filename) else filename, "Changes authentication", sig, True)
-                      continue
+                          if is_workflow_path(filename):
+                              continue
+                      else:
+                          head_oidc = extract_workflow_oidc_perms(head_text)
+                          base_oidc = extract_workflow_oidc_perms(base_text)
+                          if head_oidc is None or base_oidc is None:
+                              add_match(filename, "Manual DSO review required", "unparseable-workflow", False)
+                          else:
+                              added_oidc = head_oidc - base_oidc
+                              removed_oidc = base_oidc - head_oidc
+                              for _, sig in sorted(added_oidc):
+                                  add_match(filename, "Changes authentication", sig, False)
+                              for _, sig in sorted(removed_oidc):
+                                  if not any(s == sig for _, s in added_oidc):
+                                      add_match(base_path if not is_workflow_path(filename) else filename, "Changes authentication", sig, True)
+                          if is_workflow_path(filename):
+                              continue
 
                   # 4. security-monitors/ weakening only (new monitor is not a signal).
+                  moved_out_of_sec_mon = prev_filename.startswith("security-monitors/") and not filename.startswith("security-monitors/")
                   if filename.startswith("security-monitors/") or prev_filename.startswith("security-monitors/"):
                       if status == "added" and not prev_filename:
                           continue
-                      if status == "removed" or (prev_filename.startswith("security-monitors/") and not filename.startswith("security-monitors/")):
+                      if status == "removed" or moved_out_of_sec_mon:
                           add_match(base_path, "Weakens security tooling", "security-monitors/removed", True)
-                          continue
-                      if patch:
-                          sm_added, sm_removed = parse_patch_lines(patch)
-                          added_text = "\n".join(
-                              ln[1:] for ln in patch.splitlines() if ln.startswith("+") and not ln.startswith("+++")
-                          )
-                      else:
-                          head_text = fetch_content(filename, "head")
-                          base_text = fetch_content(base_path, "base")
-                          if head_text is None or base_text is None:
-                              add_match(filename, "Manual DSO review required", "content-unavailable", False)
+                          if status == "removed":
                               continue
-                          sm_added, sm_removed = resolve_changed_lines("", base_text, head_text, status)
-                          added_text = "\n".join(
-                              ln for idx, ln in enumerate(head_text.splitlines(), start=1) if idx in sm_added
-                          )
-                      if SECURITY_MONITOR_WEAKEN_RE.search(added_text):
-                          add_match(filename, "Weakens security tooling", "security-monitors/weakened", False)
-                      elif sm_removed and not sm_added:
-                          add_match(filename, "Weakens security tooling", "security-monitors/narrowed", True)
-                      continue
+                      else:
+                          if patch:
+                              sm_added, sm_removed = parse_patch_lines(patch)
+                              added_text = "\n".join(
+                                  ln[1:] for ln in patch.splitlines() if ln.startswith("+") and not ln.startswith("+++")
+                              )
+                          else:
+                              head_text = fetch_content(filename, "head")
+                              base_text = fetch_content(base_path, "base")
+                              if head_text is None or base_text is None:
+                                  add_match(filename, "Manual DSO review required", "content-unavailable", False)
+                                  continue
+                              sm_added, sm_removed = resolve_changed_lines("", base_text, head_text, status)
+                              added_text = "\n".join(
+                                  ln for idx, ln in enumerate(head_text.splitlines(), start=1) if idx in sm_added
+                              )
+                          if SECURITY_MONITOR_WEAKEN_RE.search(added_text):
+                              add_match(filename, "Weakens security tooling", "security-monitors/weakened", False)
+                          elif sm_removed and not sm_added:
+                              add_match(filename, "Weakens security tooling", "security-monitors/narrowed", True)
+                          continue
 
                   # 5a. Terraform JSON (*.tf.json): parse resource/data blocks (R5, R11).
                   if filename.endswith(".tf.json") or prev_filename.endswith(".tf.json"):
-                      head_raw = "" if (status == "removed" or not filename.endswith(".tf.json")) else fetch_content(filename, "head")
-                      base_raw = "" if (status == "added" or not base_path.endswith(".tf.json")) else fetch_content(base_path, "base")
+                      head_is_tf_json = status != "removed" and filename.endswith(".tf.json")
+                      base_is_tf_json = status != "added" and base_path.endswith(".tf.json") and not moved_out_of_sec_mon
+                      head_raw = fetch_content(filename, "head") if head_is_tf_json else ""
+                      base_raw = fetch_content(base_path, "base") if base_is_tf_json else ""
                       if head_raw is None or base_raw is None:
                           add_match(filename, "Manual DSO review required", "content-unavailable", False)
+                      else:
+                          try:
+                              head_obj = load_json_no_duplicates(head_raw) if head_raw.strip() else {}
+                              base_obj = load_json_no_duplicates(base_raw) if base_raw.strip() else {}
+                          except Exception:
+                              add_match(filename, "Manual DSO review required", "unparseable-tf-json", False)
+                          else:
+                              head_blks = extract_tf_json_blocks(head_obj)
+                              base_blks = extract_tf_json_blocks(base_obj)
+                              for key in sorted(set(head_blks.keys()) | set(base_blks.keys())):
+                                  kind, rtype, _ = key
+                                  if head_blks.get(key) == base_blks.get(key):
+                                      continue
+                                  removed_only_blk = key not in head_blks
+                                  for trig in classify_tf_resource_type(rtype):
+                                      add_match(
+                                          base_path if (removed_only_blk and not filename.endswith(".tf.json")) else filename,
+                                          trig,
+                                          f"{kind}.{rtype}",
+                                          removed_only_blk,
+                                      )
+                      if filename.endswith(".tf.json"):
                           continue
-                      try:
-                          head_obj = json.loads(head_raw) if head_raw.strip() else {}
-                          base_obj = json.loads(base_raw) if base_raw.strip() else {}
-                      except Exception:
-                          add_match(filename, "Manual DSO review required", "content-unavailable", False)
-                          continue
-                      head_blks = extract_tf_json_blocks(head_obj)
-                      base_blks = extract_tf_json_blocks(base_obj)
-                      for key in sorted(set(head_blks.keys()) | set(base_blks.keys())):
-                          kind, rtype, _ = key
-                          if head_blks.get(key) == base_blks.get(key):
-                              continue
-                          removed_only_blk = key not in head_blks
-                          for trig in classify_tf_resource_type(rtype):
-                              add_match(
-                                  base_path if (removed_only_blk and not filename.endswith(".tf.json")) else filename,
-                                  trig,
-                                  f"{kind}.{rtype}",
-                                  removed_only_blk,
-                              )
-                      continue
 
                   # 5b. Terraform HCL (.tf): enclosing resource/data block match (R5, R11).
                   if filename.endswith(".tf") or prev_filename.endswith(".tf"):
-                      need_head = status != "removed" and filename.endswith(".tf") and (not patch or bool(added_lines))
-                      need_base = status != "added" and base_path.endswith(".tf") and (not patch or bool(removed_lines))
+                      head_is_tf = status != "removed" and filename.endswith(".tf")
+                      base_is_tf = status != "added" and base_path.endswith(".tf") and not moved_out_of_sec_mon
+                      cross_type_into_tf = head_is_tf and not base_is_tf
+                      need_head = head_is_tf and (cross_type_into_tf or not patch or bool(added_lines))
+                      need_base = base_is_tf and (not head_is_tf or not patch or bool(removed_lines))
                       head_text = fetch_content(filename, "head") if need_head else ""
                       base_text = fetch_content(base_path, "base") if need_base else ""
                       if (need_head and head_text is None) or (need_base and base_text is None):
                           add_match(filename, "Manual DSO review required", "content-unavailable", False)
+                      else:
+                          if cross_type_into_tf:
+                              tf_added = set(range(1, len((head_text or "").splitlines()) + 1))
+                              tf_removed = set()
+                          elif base_is_tf and not head_is_tf:
+                              tf_added = set()
+                              tf_removed = set(range(1, len((base_text or "").splitlines()) + 1))
+                          else:
+                              tf_added, tf_removed = resolve_changed_lines(patch, base_text or "", head_text or "", status)
+                          matched_in_head: set[tuple[str, str]] = set()
+                          if head_text and tf_added:
+                              for blk in parse_hcl_top_blocks(head_text):
+                                  if any(blk["start"] <= ln <= blk["end"] for ln in tf_added):
+                                      for trig in classify_tf_resource_type(blk["type"]):
+                                          sig = f"{blk['kind']}.{blk['type']}"
+                                          matched_in_head.add((trig, sig))
+                                          add_match(filename, trig, sig, False)
+                          if base_text and tf_removed:
+                              for blk in parse_hcl_top_blocks(base_text):
+                                  if any(blk["start"] <= ln <= blk["end"] for ln in tf_removed):
+                                      for trig in classify_tf_resource_type(blk["type"]):
+                                          sig = f"{blk['kind']}.{blk['type']}"
+                                          if (trig, sig) not in matched_in_head:
+                                              add_match(base_path if not filename.endswith(".tf") else filename, trig, sig, True)
+                      if filename.endswith(".tf"):
                           continue
-                      tf_added, tf_removed = resolve_changed_lines(patch, base_text or "", head_text or "", status)
-                      matched_in_head: set[tuple[str, str]] = set()
-                      if head_text and tf_added:
-                          for blk in parse_hcl_top_blocks(head_text):
-                              if any(blk["start"] <= ln <= blk["end"] for ln in tf_added):
-                                  for trig in classify_tf_resource_type(blk["type"]):
-                                      sig = f"{blk['kind']}.{blk['type']}"
-                                      matched_in_head.add((trig, sig))
-                                      add_match(filename, trig, sig, False)
-                      if base_text and tf_removed:
-                          for blk in parse_hcl_top_blocks(base_text):
-                              if any(blk["start"] <= ln <= blk["end"] for ln in tf_removed):
-                                  for trig in classify_tf_resource_type(blk["type"]):
-                                      sig = f"{blk['kind']}.{blk['type']}"
-                                      if (trig, sig) not in matched_in_head:
-                                          add_match(base_path if not filename.endswith(".tf") else filename, trig, sig, True)
-                      continue
 
                   # 6. Terraform env files (*.tfvars.json): JSON key-path diff (R5, R7).
                   if filename.endswith(".tfvars.json") or prev_filename.endswith(".tfvars.json"):
-                      head_raw = "" if (status == "removed" or not filename.endswith(".tfvars.json")) else fetch_content(filename, "head")
-                      base_raw = "" if (status == "added" or not base_path.endswith(".tfvars.json")) else fetch_content(base_path, "base")
+                      head_is_tfvars = status != "removed" and filename.endswith(".tfvars.json")
+                      base_is_tfvars = status != "added" and base_path.endswith(".tfvars.json") and not moved_out_of_sec_mon
+                      head_raw = fetch_content(filename, "head") if head_is_tfvars else ""
+                      base_raw = fetch_content(base_path, "base") if base_is_tfvars else ""
                       if head_raw is None or base_raw is None:
                           add_match(filename, "Manual DSO review required", "content-unavailable", False)
+                      else:
+                          try:
+                              head_obj = json.loads(head_raw) if head_raw.strip() else {}
+                              base_obj = json.loads(base_raw) if base_raw.strip() else {}
+                          except Exception:
+                              add_match(filename, "Manual DSO review required", "content-unavailable", False)
+                          else:
+                              for key_path, change_kind in diff_json_paths(base_obj, head_obj):
+                                  for trig in classify_env_key_path(key_path):
+                                      add_match(filename, trig, f"tfvars:{key_path}", change_kind == "removed")
+                      if filename.endswith(".tfvars.json"):
                           continue
-                      try:
-                          head_obj = json.loads(head_raw) if head_raw.strip() else {}
-                          base_obj = json.loads(base_raw) if base_raw.strip() else {}
-                      except Exception:
-                          add_match(filename, "Manual DSO review required", "content-unavailable", False)
-                          continue
-                      for key_path, change_kind in diff_json_paths(base_obj, head_obj):
-                          for trig in classify_env_key_path(key_path):
-                              add_match(filename, trig, f"tfvars:{key_path}", change_kind == "removed")
-                      continue
 
-                  # 7. Kubernetes RBAC manifests (.yaml / .yml outside workflows).
-                  if filename.endswith((".yaml", ".yml")) or prev_filename.endswith((".yaml", ".yml")):
-                      need_head = status != "removed" and filename.endswith((".yaml", ".yml"))
-                      need_base = status != "added" and base_path.endswith((".yaml", ".yml"))
-                      head_text = fetch_content(filename, "head") if need_head else ""
-                      base_text = fetch_content(base_path, "base") if need_base else ""
-                      if (need_head and head_text is None) or (need_base and base_text is None):
+                  # 7. Kubernetes RBAC manifests (.yaml / .yml outside workflows and SOPS).
+                  head_is_k8s = (
+                      status != "removed"
+                      and filename.endswith((".yaml", ".yml"))
+                      and not is_workflow_path(filename)
+                      and not is_sops_path(filename)
+                  )
+                  base_is_k8s = (
+                      status != "added"
+                      and base_path.endswith((".yaml", ".yml"))
+                      and not is_workflow_path(base_path)
+                      and not is_sops_path(base_path)
+                      and not moved_out_of_sec_mon
+                  )
+                  if head_is_k8s or base_is_k8s:
+                      head_text = fetch_content(filename, "head") if head_is_k8s else ""
+                      base_text = fetch_content(base_path, "base") if base_is_k8s else ""
+                      if (head_is_k8s and head_text is None) or (base_is_k8s and base_text is None):
                           add_match(filename, "Manual DSO review required", "content-unavailable", False)
                           continue
                       head_rbac = parse_k8s_rbac_yaml_objects(head_text or "")
@@ -964,10 +1026,17 @@ jobs:
                               add_match(filename, "Widens access", f"k8s:{kind}", False)
                           for kind, _ in sorted(base_set - head_set):
                               if kind not in added_kinds:
-                                  add_match(base_path if not filename.endswith((".yaml", ".yml")) else filename, "Widens access", f"k8s:{kind}", True)
+                                  add_match(base_path if not head_is_k8s else filename, "Widens access", f"k8s:{kind}", True)
                       else:
-                          # Helm template fallback: strict zero-indent top-level `kind:` line match.
-                          k8s_added, k8s_removed = resolve_changed_lines(patch, base_text or "", head_text or "", status)
+                          # Helm template or YAML alias fallback: strict zero-indent top-level `kind:` line match.
+                          if head_is_k8s and not base_is_k8s:
+                              k8s_added = set(range(1, len((head_text or "").splitlines()) + 1))
+                              k8s_removed = set()
+                          elif base_is_k8s and not head_is_k8s:
+                              k8s_added = set()
+                              k8s_removed = set(range(1, len((base_text or "").splitlines()) + 1))
+                          else:
+                              k8s_added, k8s_removed = resolve_changed_lines(patch, base_text or "", head_text or "", status)
                           matched_rbac: set[str] = set()
                           if head_text and k8s_added:
                               for start, end, kind in parse_k8s_rbac_docs_fallback(head_text):
@@ -977,7 +1046,7 @@ jobs:
                           if base_text and k8s_removed:
                               for start, end, kind in parse_k8s_rbac_docs_fallback(base_text):
                                   if any(start <= ln <= end for ln in k8s_removed) and kind not in matched_rbac:
-                                      add_match(base_path if not filename.endswith((".yaml", ".yml")) else filename, "Widens access", f"k8s:{kind}", True)
+                                      add_match(base_path if not head_is_k8s else filename, "Widens access", f"k8s:{kind}", True)
 
               # 8. Optional Terraform plan artifact matching (R22).
               for plan_name, plan_text in plan_blobs:
@@ -1141,17 +1210,31 @@ jobs:
                       "X-GitHub-Api-Version": "2022-11-28",
                       "User-Agent": "dfxmachina-dso-review",
                   }
-                  req = urllib.request.Request(url, headers=headers, method="GET")
-                  try:
-                      with urllib.request.urlopen(req, timeout=30) as resp:
-                          ctype = (resp.headers.get("Content-Type") or "").lower()
-                          # Raw regular files return application/vnd.github.raw; directories,
-                          # submodules, and non-file objects return application/json metadata.
-                          if "application/json" in ctype:
+                  for attempt in (1, 2):
+                      req = urllib.request.Request(url, headers=headers, method="GET")
+                      try:
+                          with urllib.request.urlopen(req, timeout=30) as resp:
+                              ctype = (resp.headers.get("Content-Type") or "").lower()
+                              # Raw regular files return application/vnd.github.raw; directories,
+                              # submodules, and non-file objects return application/json metadata.
+                              if "application/json" in ctype:
+                                  return None
+                              return resp.read().decode("utf-8", errors="replace")
+                      except urllib.error.HTTPError as exc:
+                          if exc.code == 404:
                               return None
-                          return resp.read().decode("utf-8", errors="replace")
-                  except urllib.error.HTTPError:
-                      return None
+                          if exc.code == 403:
+                              err_body = ""
+                              try:
+                                  err_body = exc.read().decode("utf-8", errors="replace")
+                              except Exception:
+                                  err_body = ""
+                              if "too_large" in err_body:
+                                  return None
+                          if attempt == 1 and exc.code in (429, 500, 502, 503, 504):
+                              time.sleep(2)
+                              continue
+                          raise
 
 
           def load_plan_blobs(plan_dir: str) -> list[tuple[str, str]]:
