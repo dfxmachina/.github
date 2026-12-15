@@ -286,6 +286,9 @@ rc, res = run_case(
             {"filename": "security-monitors/new_alert.py", "status": "added", "patch": "@@ -0,0 +1 @@\n+enabled = True\n"},
             {"filename": "security-monitors/existing_alert.py", "status": "modified", "patch": "@@ -1 +1 @@\n-enabled = True\n+enabled = False\n"},
         ],
+        "base_files": {
+            ".github/workflows/deploy.yml": "permissions:\n  contents: read\n",
+        },
         "head_files": {
             ".github/workflows/deploy.yml": "permissions:\n  contents: read\n  id-token: write\n",
             "shared/s3.tf": 'resource "aws_s3_bucket_replication_configuration" "img" {\n  bucket = "prod-img"\n}\n',
@@ -342,6 +345,7 @@ rc, res = run_case(
         "enforce": True,
         "pr": base_pr(),
         "files": [{"filename": "shared/versions.tf", "status": "modified", "patch": "@@ -1 +1 @@\n-v1\n+v2\n"}],
+        "base_files": {"shared/versions.tf": "locals {}\n"},
         "head_files": {"shared/versions.tf": "locals {}\n"},
         "plan_files": {"shared-core-prod.json": plan_clean},
         "team_members": TEAM,
@@ -551,6 +555,185 @@ for cname, cbody in [("sub_h3", sub_body), ("heading_h3", h3_body), ("two_spaces
     )
     assert rc == 1 and res["flagged"] is True and res["template_flagged"] is True, f"parity failed for {cname}"
 print("PASS: section and bullet parser parity with pr-template-check (#6)")
+
+# 13. Cold-review hardening tests (Findings 1-6 and Nits 8-9).
+
+# 13a. Finding 1: fail closed when file content is unavailable (>100 MB, symlink, 404).
+rc, res = run_case(
+    "content_unavailable_fail_closed",
+    {
+        "mode": "diff",
+        "enforce": True,
+        "pr": base_pr(),
+        "files": [{"filename": "shared/iam.tf", "status": "modified", "patch": "@@ -1 +1 @@\n-a\n+b\n"}],
+        "head_files": {},
+        "team_members": TEAM,
+    },
+)
+assert rc == 1 and res["flagged"] is True
+assert any(m["signal"] == "content-unavailable" for m in res["matches"])
+
+# 13b. Finding 2: unquoted HCL labels and *.tf.json.
+rc, res = run_case(
+    "unquoted_hcl_and_tf_json",
+    {
+        "mode": "diff",
+        "enforce": False,
+        "pr": base_pr(),
+        "files": [
+            {"filename": "shared/unquoted.tf", "status": "added", "patch": "@@ -0,0 +1,3 @@\n+resource aws_iam_user x {\n+  name = \"x\"\n+}\n"},
+            {"filename": "shared/iam.tf.json", "status": "added"},
+        ],
+        "head_files": {
+            "shared/unquoted.tf": 'resource aws_iam_user x {\n  name = "x"\n}\n',
+            "shared/iam.tf.json": json.dumps({"resource": {"aws_iam_role": {"r": {"name": "r"}}}}),
+        },
+        "team_members": TEAM,
+    },
+)
+assert res["flagged"] is True
+sigs = {(m["file"], m["signal"]) for m in res["matches"]}
+assert ("shared/unquoted.tf", "resource.aws_iam_user") in sigs
+assert ("shared/iam.tf.json", "resource.aws_iam_role") in sigs
+
+# 13c. Finding 3: YAML workflow flow mapping, quoted key, and rename into .github/workflows/.
+rc, res = run_case(
+    "workflow_yaml_variants_and_rename",
+    {
+        "mode": "diff",
+        "enforce": False,
+        "pr": base_pr(),
+        "files": [
+            {"filename": ".github/workflows/flow.yml", "status": "added"},
+            {"filename": ".github/workflows/qkey.yml", "status": "added"},
+            {"filename": ".github/workflows/renamed.yml", "previous_filename": "docs/template.yml", "status": "renamed"},
+        ],
+        "base_files": {
+            "docs/template.yml": "permissions:\n  id-token: write\n",
+        },
+        "head_files": {
+            ".github/workflows/flow.yml": "permissions: { id-token: write }\n",
+            ".github/workflows/qkey.yml": 'permissions:\n  "id-token": write\n',
+            ".github/workflows/renamed.yml": "permissions:\n  id-token: write\n",
+        },
+        "team_members": TEAM,
+    },
+)
+matched_wf = {m["file"] for m in res["matches"] if m["trigger"] == "Changes authentication"}
+assert ".github/workflows/flow.yml" in matched_wf
+assert ".github/workflows/qkey.yml" in matched_wf
+assert ".github/workflows/renamed.yml" in matched_wf
+
+# 13d. Finding 4: K8s RBAC with nested labels.kind before top-level kind, and kind: List wrapper.
+spoofed_rbac = (
+    "apiVersion: rbac.authorization.k8s.io/v1\n"
+    "metadata:\n"
+    "  name: sneaky\n"
+    "  labels:\n"
+    "    kind: helper\n"
+    "kind: ClusterRoleBinding\n"
+)
+list_rbac = (
+    "apiVersion: v1\n"
+    "kind: List\n"
+    "items:\n"
+    "  - apiVersion: rbac.authorization.k8s.io/v1\n"
+    "    kind: RoleBinding\n"
+    "    metadata:\n"
+    "      name: rb\n"
+)
+rc, res = run_case(
+    "k8s_rbac_spoof_and_list",
+    {
+        "mode": "diff",
+        "enforce": False,
+        "pr": base_pr(),
+        "files": [
+            {"filename": "k8s/spoof.yaml", "status": "added"},
+            {"filename": "k8s/list.yaml", "status": "added"},
+        ],
+        "head_files": {"k8s/spoof.yaml": spoofed_rbac, "k8s/list.yaml": list_rbac},
+        "team_members": TEAM,
+    },
+)
+sigs = {(m["file"], m["signal"]) for m in res["matches"]}
+assert ("k8s/spoof.yaml", "k8s:ClusterRoleBinding") in sigs
+assert ("k8s/list.yaml", "k8s:RoleBinding") in sigs
+
+# 13e. Finding 5: PR file list truncated past GitHub 3000-file cap fails closed.
+trunc_pr = base_pr()
+trunc_pr["changed_files"] = 3005
+rc, res = run_case(
+    "file_list_truncated",
+    {
+        "mode": "diff",
+        "enforce": True,
+        "pr": trunc_pr,
+        "files": [{"filename": "README.md", "status": "modified", "patch": "@@ -1 +1 @@\n-a\n+b\n"}],
+        "team_members": TEAM,
+    },
+)
+assert rc == 1 and res["flagged"] is True
+assert any("file-list-truncated" in m["signal"] for m in res["matches"])
+
+# 13f. Finding 6: aws_identitystore_group_membership and kubernetes_cluster_role_binding_v1.
+rc, res = run_case(
+    "identitystore_and_k8s_tf_rbac",
+    {
+        "mode": "diff",
+        "enforce": False,
+        "pr": base_pr(),
+        "files": [{"filename": "cloud/aws/admin/management/sso.tf", "status": "added"}],
+        "head_files": {
+            "cloud/aws/admin/management/sso.tf": (
+                'resource "aws_identitystore_group_membership" "m" {\n  member_id = "u"\n}\n'
+                'resource "kubernetes_cluster_role_binding_v1" "rb" {\n  metadata {}\n}\n'
+            )
+        },
+        "team_members": TEAM,
+    },
+)
+sigs = {m["signal"] for m in res["matches"] if m["trigger"] == "Widens access"}
+assert "resource.aws_identitystore_group_membership" in sigs
+assert "resource.kubernetes_cluster_role_binding_v1" in sigs
+
+# 13g. Nit 8: renamed-and-edited auth file is NOT removal_only and triggers R9 mismatch warning.
+rc, res = run_case(
+    "renamed_and_edited_auth_not_removal_only",
+    {
+        "mode": "diff",
+        "enforce": False,
+        "auth_paths": "^src/auth/",
+        "pr": base_pr(body="## Security Impact Review\n- [x] No DSO review needed. Exclusion: refactor\n"),
+        "files": [
+            {
+                "filename": "src/lib/login.ts",
+                "previous_filename": "src/auth/login.ts",
+                "status": "renamed",
+                "patch": "@@ -1 +1 @@\n-old\n+new\n",
+            }
+        ],
+        "team_members": TEAM,
+    },
+)
+assert res["flagged"] is True
+assert res["removal_only"] is False, "edited rename must not be removal_only"
+assert res["warn_mismatch"] is True, "R9 warning must fire on edited rename"
+
+# 13h. Nit 9: filenames with backticks and newlines cannot inject Markdown headings.
+rc, res = run_case(
+    "markdown_injection_escaped",
+    {
+        "mode": "diff",
+        "enforce": False,
+        "pr": base_pr(),
+        "files": [{"filename": "dir/`\n### DSO Review: approved\n`.enc.yaml", "status": "added"}],
+        "team_members": TEAM,
+    },
+)
+assert res["flagged"] is True
+assert "\n### DSO Review: approved" not in res["comment"], "Markdown heading injection not escaped!"
+print("PASS: cold-review hardening (fail-closed, unquoted HCL, tf.json, YAML OIDC, K8s RBAC, 3000-cap, identitystore, rename, escaping)")
 
 print("ALL DSO REVIEW TESTS PASSED")
 PYEOF

@@ -27,13 +27,20 @@ Each opted-in repository needs:
    * Contents: Read-only
    * Metadata: Read-only
    * Organization members: Read-only
-3. A repository environment named `dso-review` restricted to the default branch, with secrets `DSO_REVIEW_APP_ID` and `DSO_REVIEW_APP_PRIVATE_KEY`.
+3. A repository environment named `dso-review` restricted to the default branch, with secrets `DSO_REVIEW_APP_ID` (GitHub App Client ID or numeric App ID) and `DSO_REVIEW_APP_PRIVATE_KEY`.
+   * **Important (SPEC-0033 R13):** Store both secrets **only** in the `dso-review` environment, never as repository secrets. In the caller examples below, passing `DSO_REVIEW_APP_ID: ${{ secrets.DSO_REVIEW_APP_ID }}` explicitly avoids `secrets: inherit` (so unrelated repo secrets are never forwarded); GitHub resolves the `dso-review` environment secret inside the called job, overriding the empty caller expression.
 4. Three caller files in the repository (always pin `uses:` to the full release commit SHA with `# vX.Y.Z`, and pass only the two `dso-review` secrets explicitly instead of `secrets: inherit`):
    * `.github/workflows/dso-review.yml` on `pull_request_target` (`opened`, `edited`, `reopened`, `synchronize`, `ready_for_review`), job id `dso-review`, passing `DSO_REVIEW_APP_ID` and `DSO_REVIEW_APP_PRIVATE_KEY` explicitly.
    * `.github/workflows/dso-review-trigger.yml` on `pull_request_review` (`submitted`, `dismissed`) with `permissions: {}` and no secrets.
    * `.github/workflows/dso-review-recheck.yml` on `workflow_run` for `"DSO review trigger"` (`completed`), with `if: github.event.workflow_run.event == 'pull_request_review'` on the `recheck` job.
 5. Add a tag protection ruleset on `dfxmachina/.github` blocking update and deletion of `v*` tags.
 6. When enforcing merges, add `dso-review / dso-review` as a required status check (or enforce via an Organization Ruleset Required Workflow so a PR branch cannot spoof the check name) for the target repositories.
+
+**Known Phase 1 limitations:**
+
+* **Terraform `locals`, module inputs, and variable defaults (SPEC-0033 R22):** Diff matching inspects enclosing `resource` / `data` blocks (`.tf` and `.tf.json`) and env-file JSON keys, not `locals` or module internals. Repositories whose Terraform plans run in CircleCI rather than a GitHub Actions `workflow_run` artifact do not pass `plan_artifact_run_id` / `plan_artifact_name` in Phase 1.
+* **Advisory vs. app-repo stopgap:** Per SPEC-0033 R10, `mode: diff` stays advisory (`enforce: false`) until the DSO signs the 2-to-4-week false-positive review. The `mode: template` example below shows `enforce: true` as the optional app-repository stopgap where the author explicitly selected DSO review (subject to DSO approval).
+* **PR timeline deployments:** Each `dso-review` job targeting the `dso-review` environment records a deployment entry on the PR timeline (standard GitHub Actions behavior for environment-scoped jobs).
 
 **Terraform repository (Phase 1 advisory diff mode):**
 

@@ -122,7 +122,7 @@ jobs:
         id: app-token
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
-          app-id: ${{ secrets.DSO_REVIEW_APP_ID }}
+          client-id: ${{ secrets.DSO_REVIEW_APP_ID }}
           private-key: ${{ secrets.DSO_REVIEW_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
@@ -157,7 +157,7 @@ jobs:
       - name: Evaluate DSO review requirement
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          APP_ID: ${{ secrets.DSO_REVIEW_APP_ID }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           REPO: ${{ github.repository }}
           ORG: ${{ github.repository_owner }}
           PR_NUMBER_INPUT: ${{ inputs.pr_number }}
@@ -172,7 +172,6 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'DSO_REVIEW_PYTHON_EOF'
-          import base64
           import difflib
           import json
           import os
@@ -181,6 +180,7 @@ jobs:
           import urllib.error
           import urllib.parse
           import urllib.request
+          import yaml
 
           COMMENT_MARKER = "<!-- dso-review-bot -->"
 
@@ -272,6 +272,18 @@ jobs:
           )
 
 
+          K8S_TF_RBAC_TYPES = {
+              "kubernetes_cluster_role",
+              "kubernetes_cluster_role_binding",
+              "kubernetes_cluster_role_binding_v1",
+              "kubernetes_cluster_role_v1",
+              "kubernetes_role",
+              "kubernetes_role_binding",
+              "kubernetes_role_binding_v1",
+              "kubernetes_role_v1",
+          }
+
+
           def classify_tf_resource_type(rtype: str) -> list[str]:
               triggers: list[str] = []
               if rtype == "aws_iam_openid_connect_provider":
@@ -284,7 +296,9 @@ jobs:
               if (
                   rtype.startswith("aws_iam_")
                   or rtype.startswith("aws_ssoadmin_")
+                  or rtype.startswith("aws_identitystore_")
                   or rtype in ACCESS_RESOURCE_POLICIES
+                  or rtype in K8S_TF_RBAC_TYPES
               ):
                   triggers.append("Widens access")
 
@@ -344,7 +358,9 @@ jobs:
               blocks: list[dict] = []
               lines = content.splitlines()
               header_re = re.compile(
-                  r'^\s*(resource|data)\s+"([^"]+)"\s+"([^"]+)"\s*\{'
+                  r'^\s*(resource|data)\s+'
+                  r'(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_-]*))\s+'
+                  r'(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_-]*))\s*\{'
               )
               depth = 0
               in_block_comment = False
@@ -362,8 +378,8 @@ jobs:
                       if hm:
                           current = {
                               "kind": hm.group(1),
-                              "type": hm.group(2),
-                              "name": hm.group(3),
+                              "type": hm.group(2) or hm.group(3),
+                              "name": hm.group(4) or hm.group(5),
                               "start": idx,
                               "end": idx,
                           }
@@ -483,17 +499,99 @@ jobs:
               return triggers
 
 
-          def parse_k8s_rbac_docs(content: str) -> list[tuple[int, int, str]]:
-              """Return (start_line, end_line, kind) for YAML docs declaring K8s RBAC."""
-              rbac_kinds = {"Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding"}
+          K8S_RBAC_KINDS = {"Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding"}
+
+
+          def extract_tf_json_blocks(obj) -> dict[tuple[str, str, str], str]:
+              """Extract (kind, rtype, name) -> canonical JSON string from *.tf.json."""
+              out: dict[tuple[str, str, str], str] = {}
+              if not isinstance(obj, dict):
+                  return out
+              for kind in ("resource", "data"):
+                  section = obj.get(kind)
+                  entries = section if isinstance(section, list) else ([section] if isinstance(section, dict) else [])
+                  for entry in entries:
+                      if not isinstance(entry, dict):
+                          continue
+                      for rtype, named in entry.items():
+                          if not isinstance(named, dict):
+                              continue
+                          for rname, body in named.items():
+                              out[(kind, str(rtype), str(rname))] = json.dumps(body, sort_keys=True)
+              return out
+
+
+          def extract_workflow_oidc_perms(content: str) -> set[tuple[str, str]] | None:
+              """Return set of (scope, signal) for OIDC write permissions, or None on YAML parse error."""
+              if not content.strip():
+                  return set()
+              try:
+                  doc = yaml.safe_load(content)
+              except Exception:
+                  return None
+              if doc is None:
+                  return set()
+              if not isinstance(doc, dict):
+                  return None
+
+              found: set[tuple[str, str]] = set()
+
+              def inspect_perms(scope: str, perms):
+                  if isinstance(perms, str) and perms.strip().lower() == "write-all":
+                      found.add((scope, "permissions: write-all"))
+                  elif isinstance(perms, dict):
+                      for k, v in perms.items():
+                          if str(k).strip().lower() == "id-token" and str(v).strip().lower() == "write":
+                              found.add((scope, "id-token: write"))
+
+              inspect_perms("<workflow>", doc.get("permissions"))
+              jobs = doc.get("jobs")
+              if isinstance(jobs, dict):
+                  for jname, jbody in jobs.items():
+                      if isinstance(jbody, dict):
+                          inspect_perms(f"job:{jname}", jbody.get("permissions"))
+              return found
+
+
+          def collect_k8s_rbac_objects(doc) -> list[tuple[str, str]]:
+              """Return list of (kind, canonical_json) for all K8s RBAC objects, recursing into List.items."""
+              out: list[tuple[str, str]] = []
+              if not isinstance(doc, dict):
+                  return out
+              kind = doc.get("kind")
+              if isinstance(kind, str) and kind in K8S_RBAC_KINDS:
+                  out.append((kind, json.dumps(doc, sort_keys=True, default=str)))
+              items = doc.get("items")
+              if isinstance(items, list):
+                  for item in items:
+                      out.extend(collect_k8s_rbac_objects(item))
+              return out
+
+
+          def parse_k8s_rbac_yaml_objects(content: str) -> list[tuple[str, str]] | None:
+              """Parse multi-doc YAML with yaml.safe_load_all; return None if YAML cannot be parsed (e.g. Helm)."""
+              if not content.strip():
+                  return []
+              try:
+                  docs = list(yaml.safe_load_all(content))
+              except Exception:
+                  return None
+              out: list[tuple[str, str]] = []
+              for doc in docs:
+                  out.extend(collect_k8s_rbac_objects(doc))
+              return out
+
+
+          def parse_k8s_rbac_docs_fallback(content: str) -> list[tuple[int, int, str]]:
+              """Fallback for Helm Go templates: match only zero-indent top-level `kind:`."""
               docs: list[tuple[int, int, str]] = []
               lines = content.splitlines()
               doc_start = 1
               doc_kind = None
-              kind_re = re.compile(r"^\s*kind:\s*['\"]?([A-Za-z0-9_]+)['\"]?\s*(?:#.*)?$")
+              kind_re = re.compile(r"^kind:\s*['\"]?([A-Za-z0-9_]+)['\"]?\s*(?:#.*)?$")
               for idx, line in enumerate(lines, start=1):
-                  if re.match(r"^\s*---\s*(?:#.*)?$", line) and idx > doc_start:
-                      if doc_kind in rbac_kinds:
+                  if re.match(r"^---\s*(?:#.*)?$", line) and idx > doc_start:
+                      if doc_kind in K8S_RBAC_KINDS:
                           docs.append((doc_start, idx - 1, doc_kind))
                       doc_start = idx
                       doc_kind = None
@@ -501,9 +599,16 @@ jobs:
                   km = kind_re.match(line)
                   if km and doc_kind is None:
                       doc_kind = km.group(1)
-              if doc_kind in rbac_kinds and lines:
+              if doc_kind in K8S_RBAC_KINDS and lines:
                   docs.append((doc_start, len(lines), doc_kind))
               return docs
+
+
+          def sanitize_token(value: str) -> str:
+              """Escape control chars and backticks so PR filenames/keys cannot inject Markdown or logs."""
+              out = value.replace("\\", "\\\\").replace("`", "'")
+              out = out.replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+              return out
 
 
           def strip_comments_and_fences(body: str) -> str:
@@ -707,39 +812,35 @@ jobs:
                       if rx.search(filename):
                           add_match(filename, "Changes authentication", f"auth_path:{rx.pattern}", file_removal_only)
                       elif prev_filename and rx.search(prev_filename):
-                          add_match(prev_filename, "Changes authentication", f"auth_path:{rx.pattern}", True)
+                          add_match(prev_filename, "Changes authentication", f"auth_path:{rx.pattern}", file_removal_only)
 
                   # 2. SOPS / encrypted secret files (check both new and previous name on renames).
                   if is_sops_path(filename):
                       add_match(filename, "Widens or weakens secret or key control", os.path.basename(filename), file_removal_only)
                       continue
                   if prev_filename and is_sops_path(prev_filename):
-                      add_match(prev_filename, "Widens or weakens secret or key control", os.path.basename(prev_filename), True)
+                      add_match(prev_filename, "Widens or weakens secret or key control", os.path.basename(prev_filename), file_removal_only)
 
-                  # 3. GitHub Actions OIDC permission `id-token: write` (quoted or unquoted) or `permissions: write-all`.
+                  # 3. GitHub Actions OIDC permissions via YAML parsing (handles flow maps, quoted keys, write-all, renames).
                   if is_workflow_path(filename) or (prev_filename and is_workflow_path(prev_filename)):
-                      head_text = "" if status == "removed" else (fetch_content(filename, "head") or "")
-                      base_text = "" if status == "added" else (fetch_content(base_path, "base") or "")
-                      wf_added, wf_removed = resolve_changed_lines(patch, base_text, head_text, status)
-                      oidc_re = re.compile(
-                          r"""^\s*(id-token\s*:\s*['"]?write['"]?|permissions\s*:\s*['"]?write-all['"]?)\b"""
-                      )
-                      head_hits = [
-                          oidc_re.match(ln).group(1).strip()
-                          for idx, ln in enumerate(head_text.splitlines(), start=1)
-                          if idx in wf_added and oidc_re.match(ln)
-                      ]
-                      base_hits = [
-                          oidc_re.match(ln).group(1).strip()
-                          for idx, ln in enumerate(base_text.splitlines(), start=1)
-                          if idx in wf_removed and oidc_re.match(ln)
-                      ]
-                      if head_hits:
-                          sig = "permissions: write-all" if any("write-all" in h for h in head_hits) else "id-token: write"
+                      head_text = "" if (status == "removed" or not is_workflow_path(filename)) else fetch_content(filename, "head")
+                      base_text = "" if (status == "added" or not is_workflow_path(base_path)) else fetch_content(base_path, "base")
+                      if head_text is None or base_text is None:
+                          add_match(filename, "Manual DSO review required", "content-unavailable", False)
+                          continue
+                      head_oidc = extract_workflow_oidc_perms(head_text)
+                      base_oidc = extract_workflow_oidc_perms(base_text)
+                      if head_oidc is None or base_oidc is None:
+                          add_match(filename, "Manual DSO review required", "unparseable-workflow", False)
+                          continue
+                      added_oidc = head_oidc - base_oidc
+                      removed_oidc = base_oidc - head_oidc
+                      for _, sig in sorted(added_oidc):
                           add_match(filename, "Changes authentication", sig, False)
-                      elif base_hits:
-                          sig = "permissions: write-all" if any("write-all" in h for h in base_hits) else "id-token: write"
-                          add_match(base_path if not is_workflow_path(filename) else filename, "Changes authentication", sig, True)
+                      for _, sig in sorted(removed_oidc):
+                          if not any(s == sig for _, s in added_oidc):
+                              add_match(base_path if not is_workflow_path(filename) else filename, "Changes authentication", sig, True)
+                      continue
 
                   # 4. security-monitors/ weakening only (new monitor is not a signal).
                   if filename.startswith("security-monitors/") or prev_filename.startswith("security-monitors/"):
@@ -754,8 +855,11 @@ jobs:
                               ln[1:] for ln in patch.splitlines() if ln.startswith("+") and not ln.startswith("+++")
                           )
                       else:
-                          head_text = fetch_content(filename, "head") or ""
-                          base_text = fetch_content(base_path, "base") or ""
+                          head_text = fetch_content(filename, "head")
+                          base_text = fetch_content(base_path, "base")
+                          if head_text is None or base_text is None:
+                              add_match(filename, "Manual DSO review required", "content-unavailable", False)
+                              continue
                           sm_added, sm_removed = resolve_changed_lines("", base_text, head_text, status)
                           added_text = "\n".join(
                               ln for idx, ln in enumerate(head_text.splitlines(), start=1) if idx in sm_added
@@ -766,11 +870,45 @@ jobs:
                           add_match(filename, "Weakens security tooling", "security-monitors/narrowed", True)
                       continue
 
-                  # 5. Terraform HCL (.tf): enclosing resource/data block match (R5, R11).
+                  # 5a. Terraform JSON (*.tf.json): parse resource/data blocks (R5, R11).
+                  if filename.endswith(".tf.json") or prev_filename.endswith(".tf.json"):
+                      head_raw = "" if (status == "removed" or not filename.endswith(".tf.json")) else fetch_content(filename, "head")
+                      base_raw = "" if (status == "added" or not base_path.endswith(".tf.json")) else fetch_content(base_path, "base")
+                      if head_raw is None or base_raw is None:
+                          add_match(filename, "Manual DSO review required", "content-unavailable", False)
+                          continue
+                      try:
+                          head_obj = json.loads(head_raw) if head_raw.strip() else {}
+                          base_obj = json.loads(base_raw) if base_raw.strip() else {}
+                      except Exception:
+                          add_match(filename, "Manual DSO review required", "content-unavailable", False)
+                          continue
+                      head_blks = extract_tf_json_blocks(head_obj)
+                      base_blks = extract_tf_json_blocks(base_obj)
+                      for key in sorted(set(head_blks.keys()) | set(base_blks.keys())):
+                          kind, rtype, _ = key
+                          if head_blks.get(key) == base_blks.get(key):
+                              continue
+                          removed_only_blk = key not in head_blks
+                          for trig in classify_tf_resource_type(rtype):
+                              add_match(
+                                  base_path if (removed_only_blk and not filename.endswith(".tf.json")) else filename,
+                                  trig,
+                                  f"{kind}.{rtype}",
+                                  removed_only_blk,
+                              )
+                      continue
+
+                  # 5b. Terraform HCL (.tf): enclosing resource/data block match (R5, R11).
                   if filename.endswith(".tf") or prev_filename.endswith(".tf"):
-                      head_text = "" if status == "removed" or not filename.endswith(".tf") else (fetch_content(filename, "head") or "")
-                      base_text = "" if status == "added" or not base_path.endswith(".tf") else (fetch_content(base_path, "base") or "")
-                      tf_added, tf_removed = resolve_changed_lines(patch, base_text, head_text, status)
+                      need_head = status != "removed" and filename.endswith(".tf") and (not patch or bool(added_lines))
+                      need_base = status != "added" and base_path.endswith(".tf") and (not patch or bool(removed_lines))
+                      head_text = fetch_content(filename, "head") if need_head else ""
+                      base_text = fetch_content(base_path, "base") if need_base else ""
+                      if (need_head and head_text is None) or (need_base and base_text is None):
+                          add_match(filename, "Manual DSO review required", "content-unavailable", False)
+                          continue
+                      tf_added, tf_removed = resolve_changed_lines(patch, base_text or "", head_text or "", status)
                       matched_in_head: set[tuple[str, str]] = set()
                       if head_text and tf_added:
                           for blk in parse_hcl_top_blocks(head_text):
@@ -790,16 +928,17 @@ jobs:
 
                   # 6. Terraform env files (*.tfvars.json): JSON key-path diff (R5, R7).
                   if filename.endswith(".tfvars.json") or prev_filename.endswith(".tfvars.json"):
-                      head_raw = "" if status == "removed" or not filename.endswith(".tfvars.json") else (fetch_content(filename, "head") or "")
-                      base_raw = "" if status == "added" or not base_path.endswith(".tfvars.json") else (fetch_content(base_path, "base") or "")
+                      head_raw = "" if (status == "removed" or not filename.endswith(".tfvars.json")) else fetch_content(filename, "head")
+                      base_raw = "" if (status == "added" or not base_path.endswith(".tfvars.json")) else fetch_content(base_path, "base")
+                      if head_raw is None or base_raw is None:
+                          add_match(filename, "Manual DSO review required", "content-unavailable", False)
+                          continue
                       try:
                           head_obj = json.loads(head_raw) if head_raw.strip() else {}
-                      except Exception:
-                          head_obj = {}
-                      try:
                           base_obj = json.loads(base_raw) if base_raw.strip() else {}
                       except Exception:
-                          base_obj = {}
+                          add_match(filename, "Manual DSO review required", "content-unavailable", False)
+                          continue
                       for key_path, change_kind in diff_json_paths(base_obj, head_obj):
                           for trig in classify_env_key_path(key_path):
                               add_match(filename, trig, f"tfvars:{key_path}", change_kind == "removed")
@@ -807,19 +946,38 @@ jobs:
 
                   # 7. Kubernetes RBAC manifests (.yaml / .yml outside workflows).
                   if filename.endswith((".yaml", ".yml")) or prev_filename.endswith((".yaml", ".yml")):
-                      head_text = "" if status == "removed" or not filename.endswith((".yaml", ".yml")) else (fetch_content(filename, "head") or "")
-                      base_text = "" if status == "added" or not base_path.endswith((".yaml", ".yml")) else (fetch_content(base_path, "base") or "")
-                      k8s_added, k8s_removed = resolve_changed_lines(patch, base_text, head_text, status)
-                      matched_rbac: set[str] = set()
-                      if head_text and k8s_added:
-                          for start, end, kind in parse_k8s_rbac_docs(head_text):
-                              if any(start <= ln <= end for ln in k8s_added):
-                                  matched_rbac.add(kind)
-                                  add_match(filename, "Widens access", f"k8s:{kind}", False)
-                      if base_text and k8s_removed:
-                          for start, end, kind in parse_k8s_rbac_docs(base_text):
-                              if any(start <= ln <= end for ln in k8s_removed) and kind not in matched_rbac:
+                      need_head = status != "removed" and filename.endswith((".yaml", ".yml"))
+                      need_base = status != "added" and base_path.endswith((".yaml", ".yml"))
+                      head_text = fetch_content(filename, "head") if need_head else ""
+                      base_text = fetch_content(base_path, "base") if need_base else ""
+                      if (need_head and head_text is None) or (need_base and base_text is None):
+                          add_match(filename, "Manual DSO review required", "content-unavailable", False)
+                          continue
+                      head_rbac = parse_k8s_rbac_yaml_objects(head_text or "")
+                      base_rbac = parse_k8s_rbac_yaml_objects(base_text or "")
+                      if head_rbac is not None and base_rbac is not None:
+                          head_set = set(head_rbac)
+                          base_set = set(base_rbac)
+                          added_kinds: set[str] = set()
+                          for kind, _ in sorted(head_set - base_set):
+                              added_kinds.add(kind)
+                              add_match(filename, "Widens access", f"k8s:{kind}", False)
+                          for kind, _ in sorted(base_set - head_set):
+                              if kind not in added_kinds:
                                   add_match(base_path if not filename.endswith((".yaml", ".yml")) else filename, "Widens access", f"k8s:{kind}", True)
+                      else:
+                          # Helm template fallback: strict zero-indent top-level `kind:` line match.
+                          k8s_added, k8s_removed = resolve_changed_lines(patch, base_text or "", head_text or "", status)
+                          matched_rbac: set[str] = set()
+                          if head_text and k8s_added:
+                              for start, end, kind in parse_k8s_rbac_docs_fallback(head_text):
+                                  if any(start <= ln <= end for ln in k8s_added):
+                                      matched_rbac.add(kind)
+                                      add_match(filename, "Widens access", f"k8s:{kind}", False)
+                          if base_text and k8s_removed:
+                              for start, end, kind in parse_k8s_rbac_docs_fallback(base_text):
+                                  if any(start <= ln <= end for ln in k8s_removed) and kind not in matched_rbac:
+                                      add_match(base_path if not filename.endswith((".yaml", ".yml")) else filename, "Widens access", f"k8s:{kind}", True)
 
               # 8. Optional Terraform plan artifact matching (R22).
               for plan_name, plan_text in plan_blobs:
@@ -927,7 +1085,9 @@ jobs:
                   lines.append(f"- PR description (`template:{template_format}`): `DSO review required`")
               for m in matches:
                   suffix = " (removal-only match)" if m["removal_only"] else ""
-                  lines.append(f"- `{m['file']}` -> **{m['trigger']}** (`{m['signal']}`){suffix}")
+                  safe_file = sanitize_token(str(m["file"]))
+                  safe_sig = sanitize_token(str(m["signal"]))
+                  lines.append(f"- `{safe_file}` -> **{m['trigger']}** (`{safe_sig}`){suffix}")
 
               return "\n".join(lines)
 
@@ -972,17 +1132,26 @@ jobs:
                       url = next_url
                   return items
 
-              def get_file_content(self, repo: str, path: str, ref: str) -> str:
+              def get_file_content(self, repo: str, path: str, ref: str) -> str | None:
                   quoted = urllib.parse.quote(path, safe="/")
+                  url = f"https://api.github.com/repos/{repo}/contents/{quoted}?ref={urllib.parse.quote(ref)}"
+                  headers = {
+                      "Accept": "application/vnd.github.raw",
+                      "Authorization": f"Bearer {self.token}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "dfxmachina-dso-review",
+                  }
+                  req = urllib.request.Request(url, headers=headers, method="GET")
                   try:
-                      data, _ = self.request("GET", f"repos/{repo}/contents/{quoted}?ref={urllib.parse.quote(ref)}")
-                  except urllib.error.HTTPError as exc:
-                      if exc.code == 404:
-                          return ""
-                      raise
-                  if isinstance(data, dict) and data.get("encoding") == "base64":
-                      return base64.b64decode(data.get("content") or "").decode("utf-8", errors="replace")
-                  return ""
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          ctype = (resp.headers.get("Content-Type") or "").lower()
+                          # Raw regular files return application/vnd.github.raw; directories,
+                          # submodules, and non-file objects return application/json metadata.
+                          if "application/json" in ctype:
+                              return None
+                          return resp.read().decode("utf-8", errors="replace")
+                  except urllib.error.HTTPError:
+                      return None
 
 
           def load_plan_blobs(plan_dir: str) -> list[tuple[str, str]]:
@@ -1022,6 +1191,16 @@ jobs:
               diff_matches: list[dict] = []
               if mode in ("diff", "both"):
                   diff_matches = evaluate_diff(files, fetch_content, auth_paths, plan_blobs)
+                  pr_changed = int(pr.get("changed_files") or 0)
+                  if pr_changed > len(files):
+                      diff_matches.append(
+                          {
+                              "file": "<pull-request>",
+                              "trigger": "Manual DSO review required",
+                              "signal": f"file-list-truncated ({len(files)}/{pr_changed})",
+                              "removal_only": False,
+                          }
+                      )
 
               use_template = mode in ("template", "both")
               template_flagged = use_template and tpl["template_flagged"]
@@ -1079,8 +1258,8 @@ jobs:
                   head_map = fx.get("head_files") or {}
                   base_map = fx.get("base_files") or {}
 
-                  def fx_fetch(path: str, which: str) -> str:
-                      return head_map.get(path, "") if which == "head" else base_map.get(path, "")
+                  def fx_fetch(path: str, which: str) -> str | None:
+                      return head_map.get(path) if which == "head" else base_map.get(path)
 
                   plan_blobs = [(k, v) for k, v in (fx.get("plan_files") or {}).items()]
                   code, res = run_evaluation(
@@ -1144,9 +1323,9 @@ jobs:
               team_resp = gh.paginate(f"orgs/{org}/teams/{reviewer_team}/members")
               team_members = {m["login"] for m in team_resp if isinstance(m, dict) and m.get("login")}
 
-              content_cache: dict[tuple[str, str], str] = {}
+              content_cache: dict[tuple[str, str], str | None] = {}
 
-              def api_fetch(path: str, which: str) -> str:
+              def api_fetch(path: str, which: str) -> str | None:
                   ref = head_sha if which == "head" else merge_base_sha
                   key = (path, ref)
                   if key not in content_cache:
@@ -1174,25 +1353,24 @@ jobs:
               print(f"PR #{pr_num} head={head_sha[:7]} mode={mode} enforce={enforce} flagged={res['flagged']}")
               for m in res["matches"]:
                   print(
-                      f"  match: file={m['file']} trigger={m['trigger']} "
-                      f"signal={m['signal']} removal_only={m['removal_only']}"
+                      f"  match: file={sanitize_token(str(m['file']))} trigger={m['trigger']} "
+                      f"signal={sanitize_token(str(m['signal']))} removal_only={m['removal_only']}"
                   )
               if res["template_flagged"]:
                   print(f"  match: template={res['template']['effective_format']}")
 
               existing_comments = gh.paginate(f"repos/{repo}/issues/{pr_num}/comments")
-              # Only reuse a comment authored by this GitHub App so user or other-bot comments cannot hijack updates.
-              app_id_int = int(os.environ.get("APP_ID") or "0") if (os.environ.get("APP_ID") or "").isdigit() else 0
+              # Only reuse a comment authored by this exact GitHub App (`<app-slug>[bot]`).
+              app_slug = (os.environ.get("APP_SLUG") or "").strip().lower()
+              expected_bot_login = f"{app_slug}[bot]" if app_slug else ""
 
               def is_own_sticky(comment: dict) -> bool:
+                  if not expected_bot_login:
+                      return False
                   if COMMENT_MARKER not in (comment.get("body") or ""):
                       return False
-                  if (comment.get("user") or {}).get("type") != "Bot":
-                      return False
-                  via_id = (comment.get("performed_via_github_app") or {}).get("id")
-                  if app_id_int and via_id is not None:
-                      return int(via_id) == app_id_int
-                  return True
+                  login = ((comment.get("user") or {}).get("login") or "").lower()
+                  return login == expected_bot_login
 
               sticky = next((c for c in existing_comments if is_own_sticky(c)), None)
 
