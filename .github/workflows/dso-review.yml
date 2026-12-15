@@ -150,6 +150,7 @@ jobs:
       - name: Evaluate DSO review requirement
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_ID: ${{ secrets.DSO_REVIEW_APP_ID }}
           REPO: ${{ github.repository }}
           ORG: ${{ github.repository_owner }}
           PR_NUMBER_INPUT: ${{ inputs.pr_number }}
@@ -1161,16 +1162,20 @@ jobs:
                   print(f"  match: template={res['template']['effective_format']}")
 
               existing_comments = gh.paginate(f"repos/{repo}/issues/{pr_num}/comments")
-              # Only reuse a bot-authored comment so a user quoting COMMENT_MARKER cannot hijack updates.
-              sticky = next(
-                  (
-                      c
-                      for c in existing_comments
-                      if COMMENT_MARKER in (c.get("body") or "")
-                      and ((c.get("user") or {}).get("type") == "Bot")
-                  ),
-                  None,
-              )
+              # Only reuse a comment authored by this GitHub App so user or other-bot comments cannot hijack updates.
+              app_id_int = int(os.environ.get("APP_ID") or "0") if (os.environ.get("APP_ID") or "").isdigit() else 0
+
+              def is_own_sticky(comment: dict) -> bool:
+                  if COMMENT_MARKER not in (comment.get("body") or ""):
+                      return False
+                  if (comment.get("user") or {}).get("type") != "Bot":
+                      return False
+                  via_id = (comment.get("performed_via_github_app") or {}).get("id")
+                  if app_id_int and via_id is not None:
+                      return int(via_id) == app_id_int
+                  return True
+
+              sticky = next((c for c in existing_comments if is_own_sticky(c)), None)
 
               existing_labels = {lb.get("name") for lb in (pr.get("labels") or [])}
               if res["flagged"]:
