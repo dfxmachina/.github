@@ -12,6 +12,54 @@ We use **GitHub Actions Reusable Workflows** to maintain standard security, lint
 
 * **`pr-template-check.yml`**: Enforces the PR description template (`.github/pull_request_template.md`).
   * *Path:* `dfxmachina/.github/.github/workflows/pr-template-check.yml@main`
+* **`dso-review.yml`**: SPEC-0033 DSO review gate and app-repo template-line stopgap.
+  * *Path:* `dfxmachina/.github/.github/workflows/dso-review.yml@v1.1.0`
+* **`dso-review-recheck.yml`**: Default-branch `workflow_run` recheck that re-runs `dso-review` when a review is submitted or dismissed.
+  * *Path:* `dfxmachina/.github/.github/workflows/dso-review-recheck.yml@v1.1.0`
+
+### DSO Review Setup (`dso-review.yml` + `dso-review-recheck.yml`)
+
+Each opted-in repository needs:
+
+1. Organization team `@dfxmachina/dso-reviewers` and a `dso-review` PR label.
+2. A dedicated organization GitHub App installed only on opted-in repositories with permissions:
+   * Pull requests: Read and write
+   * Contents: Read-only
+   * Metadata: Read-only
+   * Organization members: Read-only
+3. A repository environment named `dso-review` restricted to the default branch, with secrets `DSO_REVIEW_APP_ID` and `DSO_REVIEW_APP_PRIVATE_KEY`.
+4. Three caller files in the repository:
+   * `.github/workflows/dso-review.yml` on `pull_request_target` (`opened`, `edited`, `reopened`, `synchronize`, `ready_for_review`), job id `dso-review`, `secrets: inherit`.
+   * `.github/workflows/dso-review-trigger.yml` on `pull_request_review` (`submitted`, `dismissed`) with `permissions: {}` and no secrets.
+   * `.github/workflows/dso-review-recheck.yml` on `workflow_run` for `"DSO review trigger"` (`completed`).
+5. When enforcing merges, add `dso-review / dso-review` as a required status check in the Organization Ruleset for the target repositories.
+
+**Terraform repository (Phase 1 advisory diff mode):**
+
+```yaml
+jobs:
+  dso-review:
+    uses: dfxmachina/.github/.github/workflows/dso-review.yml@v1.1.0
+    secrets: inherit
+    with:
+      mode: diff
+      enforce: false
+```
+
+**Application repository (template-line stopgap, enforced):**
+
+```yaml
+jobs:
+  dso-review:
+    uses: dfxmachina/.github/.github/workflows/dso-review.yml@v1.1.0
+    secrets: inherit
+    with:
+      mode: template
+      template_format: auto
+      enforce: true
+```
+
+When the repository adds auth, session, and data path regexes, switch `mode` to `both` and pass newline-separated regexes in `auth_paths`.
 
 ### How to use it in your Project Repositories
 

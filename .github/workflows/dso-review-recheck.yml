@@ -1,0 +1,128 @@
+name: DSO Review Recheck
+
+# Reusable default-branch workflow_run recheck (SPEC-0033 R21).
+#
+# A caller repo runs a zero-secret `pull_request_review` trigger workflow
+# ("DSO review trigger") on [submitted, dismissed]. When that trigger completes,
+# this workflow runs on the default branch and re-runs the PR's `dso-review`
+# pull_request_target workflow run so the required status check on the PR's
+# head commit updates after a DSO approves or dismisses a review.
+
+on:
+  workflow_call:
+    inputs:
+      check_name:
+        description: "Check run name produced by the dso-review caller workflow"
+        required: false
+        type: string
+        default: "dso-review / dso-review"
+
+permissions: {}
+
+jobs:
+  recheck:
+    name: dso-review-recheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Re-run dso-review check on PR head
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          CHECK_NAME: ${{ inputs.check_name }}
+          WF_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WF_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WF_PR_NUM: ${{ github.event.workflow_run.pull_requests[0].number || '' }}
+        run: |
+          set -euo pipefail
+
+          pr_num="$WF_PR_NUM"
+
+          if [ -z "$pr_num" ] && [ -n "$WF_HEAD_SHA" ]; then
+            pr_num="$(gh api "repos/${REPO}/commits/${WF_HEAD_SHA}/pulls" \
+              --jq '[.[] | select(.state == "open")] | .[0].number // empty' || true)"
+          fi
+
+          if [ -z "$pr_num" ] && [ -n "$WF_HEAD_BRANCH" ]; then
+            pr_num="$(gh api "repos/${REPO}/pulls?state=open&head=${OWNER}:${WF_HEAD_BRANCH}&per_page=10" \
+              --jq 'if length == 1 then .[0].number else empty end' || true)"
+          fi
+
+          if [ -z "$pr_num" ]; then
+            echo "Could not resolve an open PR for this review event; nothing to re-run."
+            exit 0
+          fi
+
+          pr_json="$(gh api "repos/${REPO}/pulls/${pr_num}")"
+          pr_state="$(jq -r '.state // ""' <<<"$pr_json")"
+          head_sha="$(jq -r '.head.sha // ""' <<<"$pr_json")"
+          if [ "$pr_state" != "open" ] || [ -z "$head_sha" ]; then
+            echo "PR #${pr_num} is not open; nothing to re-run."
+            exit 0
+          fi
+
+          find_check() {
+            gh api "repos/${REPO}/commits/${head_sha}/check-runs?per_page=100&filter=all" | jq -r \
+              --arg exact "$CHECK_NAME" '
+                [.check_runs // [] | .[] | select(.name == $exact or (.name | endswith(" / dso-review")))]
+                | sort_by(.id) | last | select(. != null)
+                | "\(.status) \(.conclusion // "-") \(.details_url)"
+              '
+          }
+
+          found=""
+          for _ in 1 2 3 4; do
+            found="$(find_check)"
+            [ -n "$found" ] && break
+            sleep 5
+          done
+          if [ -z "$found" ]; then
+            echo "No dso-review check run found on PR #${pr_num} (${head_sha:0:7}); nothing to re-run."
+            exit 0
+          fi
+
+          read -r status conclusion details_url <<<"$found"
+          for _ in 1 2 3 4 5 6; do
+            [ "$status" = "completed" ] && break
+            sleep 10
+            found="$(find_check)"
+            read -r status conclusion details_url <<<"$found"
+          done
+
+          if [ "$status" != "completed" ]; then
+            echo "dso-review check on PR #${pr_num} (${head_sha:0:7}) is still running; it will read the review itself."
+            exit 0
+          fi
+
+          run_id="$(sed -nE 's#.*/actions/runs/([0-9]+)/job/.*#\1#p' <<<"$details_url")"
+          if [ -z "$run_id" ]; then
+            echo "::error::Could not parse workflow run id from ${details_url}"
+            exit 1
+          fi
+
+          # Confirm head_sha is still the PR head before re-running.
+          live_head="$(gh api "repos/${REPO}/pulls/${pr_num}" --jq '.head.sha')"
+          if [ "$live_head" != "$head_sha" ]; then
+            echo "PR #${pr_num} moved to ${live_head:0:7} while waiting; not re-running stale run ${run_id}."
+            exit 0
+          fi
+
+          set +e
+          err="$(gh api -X POST "repos/${REPO}/actions/runs/${run_id}/rerun" 2>&1 >/dev/null)"
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            if grep -qi 'already running' <<<"$err"; then
+              echo "dso-review run ${run_id} is already running."
+              exit 0
+            fi
+            printf '%s\n' "$err" >&2
+            exit "$rc"
+          fi
+          echo "Re-ran dso-review run ${run_id} (previous conclusion: ${conclusion}) for PR #${pr_num} (${head_sha:0:7})."

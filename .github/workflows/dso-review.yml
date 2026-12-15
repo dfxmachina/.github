@@ -1,0 +1,1145 @@
+name: DSO Review
+
+# Reusable SPEC-0033 DSO review gate and app-repo template-line stopgap.
+#
+# Runs from the caller's base branch via `pull_request_target` (or from a
+# default-branch `workflow_run` when evaluating a Terraform plan artifact).
+# Never checks out pull request code and never expands pull request strings
+# into shell or script text. All PR data is read through the GitHub API using
+# a short-lived GitHub App token minted from the `dso-review` environment.
+#
+# Required environment secrets in the caller's `dso-review` environment
+# (deployment branches restricted to the default branch):
+#   - DSO_REVIEW_APP_ID
+#   - DSO_REVIEW_APP_PRIVATE_KEY
+#
+# Required GitHub App permissions (SPEC-0033 R16):
+#   - Pull requests: write
+#   - Contents: read
+#   - Metadata: read
+#   - Organization members: read
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "Trigger mode: diff (SPEC-0033), template (checkbox stopgap), or both"
+        required: false
+        type: string
+        default: "diff"
+      template_format:
+        description: "Template choice format when mode uses template: spec0033, legacy, or auto"
+        required: false
+        type: string
+        default: "spec0033"
+      enforce:
+        description: "Fail the check when flagged without non-author team approval on head commit"
+        required: false
+        type: boolean
+        default: false
+      reviewer_team:
+        description: "GitHub team slug under the org whose members satisfy DSO review"
+        required: false
+        type: string
+        default: "dso-reviewers"
+      label:
+        description: "PR label applied when flagged"
+        required: false
+        type: string
+        default: "dso-review"
+      environment:
+        description: "Repository environment holding DSO_REVIEW_APP_ID and DSO_REVIEW_APP_PRIVATE_KEY"
+        required: false
+        type: string
+        default: "dso-review"
+      auth_paths:
+        description: "Optional newline-separated ERE regexes for repository auth/session/data paths"
+        required: false
+        type: string
+        default: ""
+      pr_number:
+        description: "Optional PR number override when invoked from workflow_run"
+        required: false
+        type: number
+        default: 0
+      plan_artifact_run_id:
+        description: "Optional workflow run id holding a Terraform plan artifact (R22)"
+        required: false
+        type: number
+        default: 0
+      plan_artifact_name:
+        description: "Optional artifact name to inspect inside plan_artifact_run_id (R22)"
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+jobs:
+  dso-review:
+    name: dso-review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ${{ inputs.environment }}
+    permissions:
+      actions: read
+    steps:
+      - name: Validate workflow inputs and secrets
+        env:
+          APP_ID: ${{ secrets.DSO_REVIEW_APP_ID }}
+          APP_KEY: ${{ secrets.DSO_REVIEW_APP_PRIVATE_KEY }}
+          MODE: ${{ inputs.mode }}
+          TEMPLATE_FORMAT: ${{ inputs.template_format }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            diff|template|both) ;;
+            *)
+              echo "::error::Invalid mode '$MODE'. Allowed: diff, template, both."
+              exit 1
+              ;;
+          esac
+          case "$TEMPLATE_FORMAT" in
+            spec0033|legacy|auto) ;;
+            *)
+              echo "::error::Invalid template_format '$TEMPLATE_FORMAT'. Allowed: spec0033, legacy, auto."
+              exit 1
+              ;;
+          esac
+          if [ -z "$APP_ID" ] || [ -z "$APP_KEY" ]; then
+            echo "::error::DSO_REVIEW_APP_ID and DSO_REVIEW_APP_PRIVATE_KEY secrets must be set in the dso-review environment."
+            exit 1
+          fi
+
+      - name: Mint short-lived GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.DSO_REVIEW_APP_ID }}
+          private-key: ${{ secrets.DSO_REVIEW_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: read
+          permission-metadata: read
+          permission-pull-requests: write
+          permission-members: read
+
+      - name: Download optional Terraform plan artifact
+        id: plan-artifact
+        if: ${{ inputs.plan_artifact_run_id != 0 && inputs.plan_artifact_name != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PLAN_RUN_ID: ${{ inputs.plan_artifact_run_id }}
+          PLAN_NAME: ${{ inputs.plan_artifact_name }}
+        run: |
+          set -euo pipefail
+          out_dir="${RUNNER_TEMP}/dso-plan-artifact"
+          mkdir -p "$out_dir"
+          artifact_id="$(gh api "repos/${REPO}/actions/runs/${PLAN_RUN_ID}/artifacts?per_page=100" \
+            --jq ".artifacts[] | select(.name == env.PLAN_NAME and .expired == false) | .id" | head -n 1 || true)"
+          if [ -z "$artifact_id" ]; then
+            echo "No non-expired artifact named '${PLAN_NAME}' found on run ${PLAN_RUN_ID}."
+            echo "path=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh api "repos/${REPO}/actions/artifacts/${artifact_id}/zip" > "${RUNNER_TEMP}/dso-plan.zip"
+          unzip -q -o "${RUNNER_TEMP}/dso-plan.zip" -d "$out_dir"
+          echo "path=${out_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Evaluate DSO review requirement
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          ORG: ${{ github.repository_owner }}
+          PR_NUMBER_INPUT: ${{ inputs.pr_number }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number || 0 }}
+          MODE: ${{ inputs.mode }}
+          TEMPLATE_FORMAT: ${{ inputs.template_format }}
+          ENFORCE: ${{ inputs.enforce }}
+          REVIEWER_TEAM: ${{ inputs.reviewer_team }}
+          LABEL: ${{ inputs.label }}
+          AUTH_PATHS: ${{ inputs.auth_paths }}
+          PLAN_DIR: ${{ steps.plan-artifact.outputs.path || '' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'DSO_REVIEW_PYTHON_EOF'
+          import base64
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          COMMENT_MARKER = "<!-- dso-review-bot -->"
+
+          # Explicit resource-policy types (SPEC-0033: never match bare *_policy).
+          ACCESS_RESOURCE_POLICIES = {
+              "aws_api_gateway_rest_api_policy",
+              "aws_backup_vault_policy",
+              "aws_cloudwatch_log_resource_policy",
+              "aws_codeartifact_domain_permissions_policy",
+              "aws_codeartifact_repository_permissions_policy",
+              "aws_ecr_repository_policy",
+              "aws_efs_file_system_policy",
+              "aws_glacier_vault_lock",
+              "aws_kms_key_policy",
+              "aws_lambda_permission",
+              "aws_opensearch_domain_policy",
+              "aws_organizations_policy",
+              "aws_organizations_policy_attachment",
+              "aws_ram_principal_association",
+              "aws_ram_resource_share",
+              "aws_s3_bucket_policy",
+              "aws_secretsmanager_secret_policy",
+              "aws_sns_topic_policy",
+              "aws_sqs_queue_policy",
+              "aws_vpc_endpoint_policy",
+          }
+
+          EXPOSURE_EXACT = {
+              "aws_alb_listener",
+              "aws_alb_listener_rule",
+              "aws_default_network_acl",
+              "aws_lb_listener",
+              "aws_lb_listener_rule",
+              "aws_network_acl",
+              "aws_network_acl_rule",
+              "aws_security_group",
+              "aws_security_group_rule",
+              "aws_vpc_security_group_egress_rule",
+              "aws_vpc_security_group_ingress_rule",
+          }
+
+          CUSTOMER_DATA_EXACT = {
+              "aws_s3_bucket_lifecycle_configuration",
+              "aws_s3_bucket_policy",
+              "aws_s3_bucket_public_access_block",
+              "aws_s3_bucket_replication_configuration",
+          }
+
+          ENV_IGNORED_KEY_RE = re.compile(
+              r"(^|_)(image_tag|image_repository|service_versions|desired_count|"
+              r"min_capacity|max_capacity|cpu|memory|instance_type|replicas|tags|additional_tags)$",
+              re.IGNORECASE,
+          )
+          ENV_ACCESS_KEY_RE = re.compile(
+              r"(^|_)(access|external_writer_arns|writers|trust_anchor_readers|"
+              r"task_role_policy_statement_additions|iam|roles|principals|"
+              r"permissions|grants|rbac|logins|account_roles|admin_roles|sso)$|"
+              r"^service_task_role_policy_statement_additions$",
+              re.IGNORECASE,
+          )
+          ENV_SECRET_KEY_RE = re.compile(
+              r"(^|_)(secrets|service_secrets|secret_bindings|secrets_manager|"
+              r"eks_workload_secrets|eks_cluster_shared_secrets|eks_external_secrets|"
+              r"customer_integration_secrets_enabled|kms|kms_key|app_kms|data_kms|"
+              r"dmz_kms|cmk|key_arn|key_id|sops)$",
+              re.IGNORECASE,
+          )
+          ENV_EXPOSURE_KEY_RE = re.compile(
+              r"(^|_)(alb_public|alb_listener_rules|alb_trust_stores|"
+              r"eks_public_gateway|eks_ingress|ingress_tiers|allowed_cidrs|"
+              r"public_alb|listener_rules|waf|security_group)$",
+              re.IGNORECASE,
+          )
+          ENV_CUSTOMER_DATA_KEY_RE = re.compile(
+              r"^(customer_integration_customers|s3_image_backup|"
+              r"s3_image_file_delete_deny|s3_image_replication_inventory)$",
+              re.IGNORECASE,
+          )
+          ENV_SECURITY_TOOLING_KEY_RE = re.compile(
+              r"^(guardduty_|securityhub_|cloudtrail_|security_monitors_datadog_enabled)",
+              re.IGNORECASE,
+          )
+
+          SECURITY_MONITOR_WEAKEN_RE = re.compile(
+              r"\b(enabled\s*[:=]\s*false|disabled\s*[:=]\s*true|mute|muted|"
+              r"silence|silenced|downtime|suppress|suppressed|no_data_timeframe|"
+              r"notify_no_data\s*[:=]\s*false)\b",
+              re.IGNORECASE,
+          )
+
+
+          def classify_tf_resource_type(rtype: str) -> list[str]:
+              triggers: list[str] = []
+              if rtype == "aws_iam_openid_connect_provider":
+                  triggers.append("Changes authentication")
+                  return triggers
+
+              if rtype in ("aws_lb_listener_certificate", "aws_alb_listener_certificate"):
+                  return []
+
+              if (
+                  rtype.startswith("aws_iam_")
+                  or rtype.startswith("aws_ssoadmin_")
+                  or rtype in ACCESS_RESOURCE_POLICIES
+              ):
+                  triggers.append("Widens access")
+
+              if rtype in EXPOSURE_EXACT or rtype.startswith("aws_wafv2_"):
+                  triggers.append("Opens or widens exposure")
+
+              if rtype.startswith("aws_kms_") or rtype.startswith("aws_secretsmanager_"):
+                  triggers.append("Widens or weakens secret or key control")
+
+              if rtype in CUSTOMER_DATA_EXACT:
+                  triggers.append("Moves customer data")
+
+              if (
+                  rtype == "aws_cloudtrail"
+                  or rtype.startswith("aws_cloudtrail_")
+                  or rtype.startswith("aws_guardduty_")
+                  or rtype.startswith("aws_securityhub_")
+                  or rtype.startswith("aws_config_")
+              ):
+                  triggers.append("Weakens security tooling")
+
+              return triggers
+
+
+          def parse_patch_lines(patch: str) -> tuple[set[int], set[int]]:
+              added: set[int] = set()
+              removed: set[int] = set()
+              if not patch:
+                  return added, removed
+              old_line = 0
+              new_line = 0
+              hunk_re = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+              for raw in patch.splitlines():
+                  m = hunk_re.match(raw)
+                  if m:
+                      old_line = int(m.group(1))
+                      new_line = int(m.group(2))
+                      continue
+                  if raw.startswith("+++") or raw.startswith("---"):
+                      continue
+                  if raw.startswith("+"):
+                      added.add(new_line)
+                      new_line += 1
+                  elif raw.startswith("-"):
+                      removed.add(old_line)
+                      old_line += 1
+                  elif raw.startswith("\\"):
+                      continue
+                  else:
+                      old_line += 1
+                      new_line += 1
+              return added, removed
+
+
+          def parse_hcl_top_blocks(content: str) -> list[dict]:
+              """Find top-level resource/data blocks with (start_line, end_line)."""
+              blocks: list[dict] = []
+              lines = content.splitlines()
+              header_re = re.compile(
+                  r'^\s*(resource|data)\s+"([^"]+)"\s+"([^"]+)"\s*\{'
+              )
+              depth = 0
+              in_block_comment = False
+              heredoc_tag = None
+              current = None
+
+              for idx, line in enumerate(lines, start=1):
+                  if heredoc_tag is not None:
+                      if line.strip() == heredoc_tag:
+                          heredoc_tag = None
+                      continue
+
+                  if depth == 0 and not in_block_comment:
+                      hm = header_re.match(line)
+                      if hm:
+                          current = {
+                              "kind": hm.group(1),
+                              "type": hm.group(2),
+                              "name": hm.group(3),
+                              "start": idx,
+                              "end": idx,
+                          }
+
+                  i = 0
+                  n = len(line)
+                  in_string = False
+                  escaped = False
+                  while i < n:
+                      ch = line[i]
+                      nxt = line[i + 1] if i + 1 < n else ""
+                      if in_block_comment:
+                          if ch == "*" and nxt == "/":
+                              in_block_comment = False
+                              i += 2
+                              continue
+                          i += 1
+                          continue
+                      if in_string:
+                          if escaped:
+                              escaped = False
+                          elif ch == "\\":
+                              escaped = True
+                          elif ch == '"':
+                              in_string = False
+                          i += 1
+                          continue
+                      if ch == "#":
+                          break
+                      if ch == "/" and nxt == "/":
+                          break
+                      if ch == "/" and nxt == "*":
+                          in_block_comment = True
+                          i += 2
+                          continue
+                      if ch == '"':
+                          in_string = True
+                          i += 1
+                          continue
+                      if ch == "<" and nxt == "<":
+                          rest = line[i + 2 :]
+                          if rest.startswith("-"):
+                              rest = rest[1:]
+                          tm = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", rest)
+                          if tm:
+                              heredoc_tag = tm.group(1)
+                              break
+                      if ch == "{":
+                          depth += 1
+                      elif ch == "}":
+                          depth = max(0, depth - 1)
+                          if depth == 0 and current is not None:
+                              current["end"] = idx
+                              blocks.append(current)
+                              current = None
+                      i += 1
+
+              if current is not None:
+                  current["end"] = len(lines)
+                  blocks.append(current)
+              return blocks
+
+
+          def diff_json_paths(base_obj, head_obj, prefix: str = "") -> list[tuple[str, str]]:
+              """Return list of (dotted_path, change_kind: added|modified|removed)."""
+              changes: list[tuple[str, str]] = []
+              if isinstance(base_obj, dict) and isinstance(head_obj, dict):
+                  keys = sorted(set(base_obj.keys()) | set(head_obj.keys()))
+                  for k in keys:
+                      path = f"{prefix}.{k}" if prefix else str(k)
+                      if k not in base_obj:
+                          changes.append((path, "added"))
+                      elif k not in head_obj:
+                          changes.append((path, "removed"))
+                      elif base_obj[k] != head_obj[k]:
+                          if isinstance(base_obj[k], dict) and isinstance(head_obj[k], dict):
+                              changes.extend(diff_json_paths(base_obj[k], head_obj[k], path))
+                          elif (
+                              isinstance(base_obj[k], list)
+                              and isinstance(head_obj[k], list)
+                              and len(head_obj[k]) < len(base_obj[k])
+                              and all(item in base_obj[k] for item in head_obj[k])
+                          ):
+                              changes.append((path, "removed"))
+                          else:
+                              changes.append((path, "modified"))
+                  return changes
+              if base_obj != head_obj:
+                  kind = "modified"
+                  if base_obj is None:
+                      kind = "added"
+                  elif head_obj is None:
+                      kind = "removed"
+                  changes.append((prefix or "<root>", kind))
+              return changes
+
+
+          def classify_env_key_path(path: str) -> list[str]:
+              segments = [s for s in path.split(".") if s]
+              if not segments:
+                  return []
+              leaf = segments[-1]
+              if ENV_IGNORED_KEY_RE.search(leaf):
+                  return []
+              triggers: list[str] = []
+              for seg in segments:
+                  if ENV_SECRET_KEY_RE.search(seg) and "Widens or weakens secret or key control" not in triggers:
+                      triggers.append("Widens or weakens secret or key control")
+                  if ENV_ACCESS_KEY_RE.search(seg) and "Widens access" not in triggers:
+                      triggers.append("Widens access")
+                  if ENV_EXPOSURE_KEY_RE.search(seg) and "Opens or widens exposure" not in triggers:
+                      triggers.append("Opens or widens exposure")
+                  if ENV_CUSTOMER_DATA_KEY_RE.search(seg) and "Moves customer data" not in triggers:
+                      triggers.append("Moves customer data")
+                  if ENV_SECURITY_TOOLING_KEY_RE.search(seg) and "Weakens security tooling" not in triggers:
+                      triggers.append("Weakens security tooling")
+              return triggers
+
+
+          def parse_k8s_rbac_docs(content: str) -> list[tuple[int, int, str]]:
+              """Return (start_line, end_line, kind) for YAML docs declaring K8s RBAC."""
+              rbac_kinds = {"Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding"}
+              docs: list[tuple[int, int, str]] = []
+              lines = content.splitlines()
+              doc_start = 1
+              doc_kind = None
+              kind_re = re.compile(r"^\s*kind:\s*['\"]?([A-Za-z0-9_]+)['\"]?\s*(?:#.*)?$")
+              for idx, line in enumerate(lines, start=1):
+                  if re.match(r"^\s*---\s*(?:#.*)?$", line) and idx > doc_start:
+                      if doc_kind in rbac_kinds:
+                          docs.append((doc_start, idx - 1, doc_kind))
+                      doc_start = idx
+                      doc_kind = None
+                      continue
+                  km = kind_re.match(line)
+                  if km and doc_kind is None:
+                      doc_kind = km.group(1)
+              if doc_kind in rbac_kinds and lines:
+                  docs.append((doc_start, len(lines), doc_kind))
+              return docs
+
+
+          def strip_comments_and_fences(body: str) -> str:
+              cleaned = re.sub(r"<!--.*?-->", "", body)
+              cleaned = re.sub(r"<!--.*?-->", "", cleaned, flags=re.DOTALL)
+              lines = cleaned.splitlines()
+              fence_count = sum(1 for ln in lines if re.match(r"^\s*```", ln))
+              if fence_count % 2 == 0:
+                  out = []
+                  in_fence = False
+                  for ln in lines:
+                      if re.match(r"^\s*```", ln):
+                          in_fence = not in_fence
+                          continue
+                      if not in_fence:
+                          out.append(ln)
+                  return "\n".join(out)
+              return cleaned
+
+
+          def extract_security_section(body: str) -> str:
+              cleaned = strip_comments_and_fences(body or "")
+              out = []
+              grab = False
+              heading_re = re.compile(r"^#{2,3}\s+Security Impact Review\b", re.IGNORECASE)
+              any_heading_re = re.compile(r"^#{2,3}\s+")
+              for ln in cleaned.splitlines():
+                  if heading_re.match(ln):
+                      grab = True
+                      continue
+                  if grab and any_heading_re.match(ln):
+                      break
+                  if grab:
+                      out.append(ln)
+              return "\n".join(out)
+
+
+          def parse_template_choice(body: str, template_format: str) -> dict:
+              section = extract_security_section(body)
+              has_spec_lines = bool(
+                  re.search(r"No DSO review needed|DSO review required", section, re.IGNORECASE)
+              )
+              spec_required = bool(
+                  re.search(r"^\s*-\s*\[[xX]\]\s+DSO review required\b", section, re.MULTILINE | re.IGNORECASE)
+              )
+              spec_none = bool(
+                  re.search(r"^\s*-\s*\[[xX]\]\s+No DSO review needed\b", section, re.MULTILINE | re.IGNORECASE)
+              )
+              legacy_any = bool(
+                  re.search(r"^\s*-\s*\[[xX]\]\s+", section, re.MULTILINE)
+              )
+
+              effective_format = template_format
+              if template_format == "auto":
+                  effective_format = "spec0033" if has_spec_lines else "legacy"
+
+              if effective_format == "spec0033":
+                  template_flagged = spec_required
+              else:
+                  template_flagged = legacy_any
+
+              return {
+                  "effective_format": effective_format,
+                  "spec_required": spec_required,
+                  "spec_none": spec_none,
+                  "legacy_any": legacy_any,
+                  "template_flagged": template_flagged,
+              }
+
+
+          def match_plan_content(plan_text: str, source_name: str) -> list[dict]:
+              matches: list[dict] = []
+              # Try JSON plan (`terraform show -json`) first.
+              try:
+                  data = json.loads(plan_text)
+              except Exception:
+                  data = None
+
+              if isinstance(data, dict) and isinstance(data.get("resource_changes"), list):
+                  for rc in data["resource_changes"]:
+                      if not isinstance(rc, dict):
+                          continue
+                      rtype = str(rc.get("type") or "")
+                      change = rc.get("change") or {}
+                      actions = change.get("actions") or []
+                      if not actions or set(actions).issubset({"no-op", "read"}):
+                          continue
+                      triggers = classify_tf_resource_type(rtype)
+                      removal_only = set(actions) == {"delete"}
+                      for trig in triggers:
+                          matches.append(
+                              {
+                                  "file": f"plan:{source_name}",
+                                  "trigger": trig,
+                                  "signal": rtype,
+                                  "removal_only": removal_only,
+                              }
+                          )
+                  return matches
+
+              # Fallback: text plan summary lines.
+              plan_re = re.compile(
+                  r"^\s*#\s+.*\b(aws_[a-z0-9_]+)\.[A-Za-z0-9_-]+.*\b"
+                  r"(will be created|will be updated in-place|will be destroyed|must be replaced)\b"
+              )
+              for ln in plan_text.splitlines():
+                  m = plan_re.match(ln)
+                  if not m:
+                      continue
+                  rtype = m.group(1)
+                  action = m.group(2)
+                  removal_only = action == "will be destroyed"
+                  for trig in classify_tf_resource_type(rtype):
+                      matches.append(
+                          {
+                              "file": f"plan:{source_name}",
+                              "trigger": trig,
+                              "signal": rtype,
+                              "removal_only": removal_only,
+                          }
+                      )
+              return matches
+
+
+          def evaluate_diff(
+              files: list[dict],
+              fetch_content,
+              auth_path_patterns: list[str],
+              plan_blobs: list[tuple[str, str]],
+          ) -> list[dict]:
+              matches: list[dict] = []
+              seen: set[tuple[str, str, str, bool]] = set()
+
+              def add_match(filename: str, trigger: str, signal: str, removal_only: bool):
+                  key = (filename, trigger, signal, removal_only)
+                  if key not in seen:
+                      seen.add(key)
+                      matches.append(
+                          {
+                              "file": filename,
+                              "trigger": trigger,
+                              "signal": signal,
+                              "removal_only": removal_only,
+                          }
+                      )
+
+              compiled_auth = [re.compile(p) for p in auth_path_patterns if p.strip()]
+
+              for f in files:
+                  filename = f.get("filename") or ""
+                  status = f.get("status") or "modified"
+                  patch = f.get("patch") or ""
+                  added_lines, removed_lines = parse_patch_lines(patch)
+                  file_removal_only = (status == "removed") or (bool(removed_lines) and not added_lines)
+
+                  # 1. Repository auth/session/data paths (SPEC-0033 Phase 3 / Workflow signals).
+                  for rx in compiled_auth:
+                      if rx.search(filename):
+                          add_match(filename, "Changes authentication", f"auth_path:{rx.pattern}", file_removal_only)
+
+                  # 2. SOPS / encrypted secret files.
+                  base_name = os.path.basename(filename)
+                  if base_name == ".sops.yaml" or filename.endswith(".enc.yaml") or filename.endswith(".enc.yml"):
+                      add_match(filename, "Widens or weakens secret or key control", base_name, file_removal_only)
+                      continue
+
+                  # 3. GitHub Actions OIDC permission `id-token: write`.
+                  if filename.startswith(".github/workflows/") and filename.endswith((".yml", ".yaml")):
+                      head_text = "" if status == "removed" else (fetch_content(filename, "head") or "")
+                      base_text = "" if status == "added" else (fetch_content(filename, "base") or "")
+                      id_token_re = re.compile(r"^\s*id-token\s*:\s*write\b")
+                      head_has = any(
+                          id_token_re.match(ln)
+                          for idx, ln in enumerate(head_text.splitlines(), start=1)
+                          if idx in added_lines
+                      )
+                      base_has = any(
+                          id_token_re.match(ln)
+                          for idx, ln in enumerate(base_text.splitlines(), start=1)
+                          if idx in removed_lines
+                      )
+                      if head_has:
+                          add_match(filename, "Changes authentication", "id-token: write", False)
+                      elif base_has:
+                          add_match(filename, "Changes authentication", "id-token: write", True)
+
+                  # 4. security-monitors/ weakening only (new monitor is not a signal).
+                  if filename.startswith("security-monitors/"):
+                      if status == "added":
+                          continue
+                      if status == "removed":
+                          add_match(filename, "Weakens security tooling", "security-monitors/removed", True)
+                          continue
+                      patch_added_text = "\n".join(
+                          ln[1:] for ln in patch.splitlines() if ln.startswith("+") and not ln.startswith("+++")
+                      )
+                      if SECURITY_MONITOR_WEAKEN_RE.search(patch_added_text):
+                          add_match(filename, "Weakens security tooling", "security-monitors/weakened", False)
+                      elif removed_lines and not added_lines:
+                          add_match(filename, "Weakens security tooling", "security-monitors/narrowed", True)
+                      continue
+
+                  # 5. Terraform HCL (.tf): enclosing resource/data block match (R5, R11).
+                  if filename.endswith(".tf"):
+                      matched_in_head: set[tuple[str, str]] = set()
+                      if status != "removed" and added_lines:
+                          head_text = fetch_content(filename, "head") or ""
+                          for blk in parse_hcl_top_blocks(head_text):
+                              if any(blk["start"] <= ln <= blk["end"] for ln in added_lines):
+                                  for trig in classify_tf_resource_type(blk["type"]):
+                                      sig = f"{blk['kind']}.{blk['type']}"
+                                      matched_in_head.add((trig, sig))
+                                      add_match(filename, trig, sig, False)
+                      if status != "added" and removed_lines:
+                          base_text = fetch_content(filename, "base") or ""
+                          for blk in parse_hcl_top_blocks(base_text):
+                              if any(blk["start"] <= ln <= blk["end"] for ln in removed_lines):
+                                  for trig in classify_tf_resource_type(blk["type"]):
+                                      sig = f"{blk['kind']}.{blk['type']}"
+                                      if (trig, sig) not in matched_in_head:
+                                          add_match(filename, trig, sig, True)
+                      continue
+
+                  # 6. Terraform env files (*.tfvars.json): JSON key-path diff (R5, R7).
+                  if filename.endswith(".tfvars.json"):
+                      head_raw = "" if status == "removed" else (fetch_content(filename, "head") or "")
+                      base_raw = "" if status == "added" else (fetch_content(filename, "base") or "")
+                      try:
+                          head_obj = json.loads(head_raw) if head_raw.strip() else {}
+                      except Exception:
+                          head_obj = {}
+                      try:
+                          base_obj = json.loads(base_raw) if base_raw.strip() else {}
+                      except Exception:
+                          base_obj = {}
+                      for key_path, change_kind in diff_json_paths(base_obj, head_obj):
+                          for trig in classify_env_key_path(key_path):
+                              add_match(filename, trig, f"tfvars:{key_path}", change_kind == "removed")
+                      continue
+
+                  # 7. Kubernetes RBAC manifests (.yaml / .yml outside workflows).
+                  if filename.endswith((".yaml", ".yml")):
+                      matched_rbac: set[str] = set()
+                      if status != "removed" and added_lines:
+                          head_text = fetch_content(filename, "head") or ""
+                          for start, end, kind in parse_k8s_rbac_docs(head_text):
+                              if any(start <= ln <= end for ln in added_lines):
+                                  matched_rbac.add(kind)
+                                  add_match(filename, "Widens access", f"k8s:{kind}", False)
+                      if status != "added" and removed_lines:
+                          base_text = fetch_content(filename, "base") or ""
+                          for start, end, kind in parse_k8s_rbac_docs(base_text):
+                              if any(start <= ln <= end for ln in removed_lines) and kind not in matched_rbac:
+                                  add_match(filename, "Widens access", f"k8s:{kind}", True)
+
+              # 8. Optional Terraform plan artifact matching (R22).
+              for plan_name, plan_text in plan_blobs:
+                  for m in match_plan_content(plan_text, plan_name):
+                      add_match(m["file"], m["trigger"], m["signal"], m["removal_only"])
+
+              return matches
+
+
+          def evaluate_approvals(
+              reviews: list[dict],
+              team_members: set[str],
+              pr_author: str,
+              head_sha: str,
+          ) -> dict:
+              author_l = (pr_author or "").lower()
+              members_l = {m.lower() for m in team_members}
+
+              # Walk reviews in chronological order; COMMENTED does not clear an approval.
+              ordered = sorted(
+                  reviews,
+                  key=lambda r: (str(r.get("submitted_at") or ""), int(r.get("id") or 0)),
+              )
+              latest_by_user: dict[str, dict] = {}
+              for rev in ordered:
+                  user = ((rev.get("user") or {}).get("login") or "").lower()
+                  state = (rev.get("state") or "").upper()
+                  if not user or user not in members_l or user == author_l:
+                      continue
+                  if state == "COMMENTED":
+                      continue
+                  latest_by_user[user] = rev
+
+              approved_by: list[str] = []
+              for user, rev in sorted(latest_by_user.items()):
+                  state = (rev.get("state") or "").upper()
+                  commit_id = rev.get("commit_id") or ""
+                  if state == "APPROVED" and commit_id == head_sha:
+                      approved_by.append((rev.get("user") or {}).get("login") or user)
+
+              return {
+                  "approved": len(approved_by) > 0,
+                  "approved_by": approved_by,
+              }
+
+
+          def render_comment(
+              flagged: bool,
+              removal_only: bool,
+              warn_mismatch: bool,
+              matches: list[dict],
+              template_flagged: bool,
+              template_format: str,
+              approval: dict,
+              org: str,
+              reviewer_team: str,
+              head_sha: str,
+              enforce: bool,
+              is_draft: bool,
+          ) -> str:
+              short_sha = head_sha[:7]
+              lines = [COMMENT_MARKER]
+              if not flagged:
+                  lines.append(f"### DSO Review: no triggers matched on `{short_sha}`")
+                  lines.append("")
+                  lines.append("No DSO review trigger matched the current head commit.")
+                  return "\n".join(lines)
+
+              if approval["approved"]:
+                  approvers = ", ".join(f"`@{u}`" for u in approval["approved_by"])
+                  lines.append(f"### DSO Review: approved on `{short_sha}`")
+                  lines.append("")
+                  lines.append(f"Approved by {approvers} (`@{org}/{reviewer_team}`) on commit `{short_sha}`.")
+              else:
+                  state_label = "required (blocking)" if enforce else "advisory (non-blocking)"
+                  lines.append(f"### DSO Review: {state_label}")
+                  lines.append("")
+                  if is_draft:
+                      lines.append(
+                          f"Draft PR: `@{org}/{reviewer_team}` will be requested when marked ready for review."
+                      )
+                  else:
+                      lines.append(
+                          f"Waiting for an approving review from `@{org}/{reviewer_team}` "
+                          f"(excluding the PR author) on head commit `{short_sha}`."
+                      )
+
+              if removal_only:
+                  lines.append("")
+                  lines.append(
+                      "**Note:** removal-only match. Every matched signal in this diff only removes rules or blocks."
+                  )
+
+              if warn_mismatch:
+                  lines.append("")
+                  lines.append(
+                      "**Warning:** the diff matched a DSO trigger, but the PR description selected "
+                      "`No DSO review needed`. Update the Security Impact Review choice or add a one-line "
+                      "reason explaining why no trigger applies."
+                  )
+
+              lines.append("")
+              lines.append("**Matched signals:**")
+              if template_flagged:
+                  lines.append(f"- PR description (`template:{template_format}`): `DSO review required`")
+              for m in matches:
+                  suffix = " (removal-only match)" if m["removal_only"] else ""
+                  lines.append(f"- `{m['file']}` -> **{m['trigger']}** (`{m['signal']}`){suffix}")
+
+              return "\n".join(lines)
+
+
+          class GitHubClient:
+              def __init__(self, token: str):
+                  self.token = token
+
+              def request(self, method: str, url: str, body=None):
+                  if not url.startswith("http"):
+                      url = f"https://api.github.com/{url.lstrip('/')}"
+                  data = None
+                  headers = {
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {self.token}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "dfxmachina-dso-review",
+                  }
+                  if body is not None:
+                      data = json.dumps(body).encode("utf-8")
+                      headers["Content-Type"] = "application/json"
+                  req = urllib.request.Request(url, data=data, headers=headers, method=method)
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      raw = resp.read().decode("utf-8")
+                      link = resp.headers.get("Link") or ""
+                      return (json.loads(raw) if raw else None), link
+
+              def paginate(self, path: str) -> list:
+                  sep = "&" if "?" in path else "?"
+                  url = f"{path}{sep}per_page=100"
+                  items: list = []
+                  while url:
+                      data, link = self.request("GET", url)
+                      if isinstance(data, list):
+                          items.extend(data)
+                      next_url = None
+                      for part in link.split(","):
+                          if 'rel="next"' in part:
+                              m = re.search(r"<([^>]+)>", part)
+                              if m:
+                                  next_url = m.group(1)
+                      url = next_url
+                  return items
+
+              def get_file_content(self, repo: str, path: str, ref: str) -> str:
+                  quoted = urllib.parse.quote(path, safe="/")
+                  try:
+                      data, _ = self.request("GET", f"repos/{repo}/contents/{quoted}?ref={urllib.parse.quote(ref)}")
+                  except urllib.error.HTTPError as exc:
+                      if exc.code == 404:
+                          return ""
+                      raise
+                  if isinstance(data, dict) and data.get("encoding") == "base64":
+                      return base64.b64decode(data.get("content") or "").decode("utf-8", errors="replace")
+                  return ""
+
+
+          def load_plan_blobs(plan_dir: str) -> list[tuple[str, str]]:
+              blobs: list[tuple[str, str]] = []
+              if not plan_dir or not os.path.isdir(plan_dir):
+                  return blobs
+              for root, _, names in os.walk(plan_dir):
+                  for name in sorted(names):
+                      if name.endswith((".json", ".txt", ".plan", ".out")):
+                          full = os.path.join(root, name)
+                          rel = os.path.relpath(full, plan_dir)
+                          with open(full, "r", encoding="utf-8", errors="replace") as fh:
+                              blobs.append((rel, fh.read()))
+              return blobs
+
+
+          def run_evaluation(payload: dict) -> tuple[int, dict]:
+              mode = payload["mode"]
+              template_format = payload["template_format"]
+              enforce = bool(payload["enforce"])
+              org = payload["org"]
+              reviewer_team = payload["reviewer_team"]
+              pr = payload["pr"]
+              files = payload["files"]
+              reviews = payload["reviews"]
+              team_members = set(payload["team_members"])
+              auth_paths = [p for p in (payload.get("auth_paths") or "").splitlines() if p.strip()]
+              plan_blobs = payload.get("plan_blobs") or []
+              fetch_content = payload["fetch_content"]
+
+              pr_body = pr.get("body") or ""
+              pr_author = (pr.get("user") or {}).get("login") or ""
+              head_sha = (pr.get("head") or {}).get("sha") or ""
+              is_draft = bool(pr.get("draft"))
+
+              tpl = parse_template_choice(pr_body, template_format)
+              diff_matches: list[dict] = []
+              if mode in ("diff", "both"):
+                  diff_matches = evaluate_diff(files, fetch_content, auth_paths, plan_blobs)
+
+              use_template = mode in ("template", "both")
+              template_flagged = use_template and tpl["template_flagged"]
+              flagged = bool(diff_matches) or template_flagged
+
+              removal_only = bool(diff_matches) and (not template_flagged) and all(
+                  m["removal_only"] for m in diff_matches
+              )
+              warn_mismatch = (
+                  mode in ("diff", "both")
+                  and bool(diff_matches)
+                  and tpl["spec_none"]
+                  and not removal_only
+              )
+
+              approval = evaluate_approvals(reviews, team_members, pr_author, head_sha)
+              comment = render_comment(
+                  flagged=flagged,
+                  removal_only=removal_only,
+                  warn_mismatch=warn_mismatch,
+                  matches=diff_matches,
+                  template_flagged=template_flagged,
+                  template_format=tpl["effective_format"],
+                  approval=approval,
+                  org=org,
+                  reviewer_team=reviewer_team,
+                  head_sha=head_sha,
+                  enforce=enforce,
+                  is_draft=is_draft,
+              )
+
+              exit_code = 0
+              if flagged and enforce and not approval["approved"]:
+                  exit_code = 1
+
+              result = {
+                  "flagged": flagged,
+                  "removal_only": removal_only,
+                  "warn_mismatch": warn_mismatch,
+                  "matches": diff_matches,
+                  "template": tpl,
+                  "template_flagged": template_flagged,
+                  "approval": approval,
+                  "comment": comment,
+                  "exit_code": exit_code,
+              }
+              return exit_code, result
+
+
+          def main() -> int:
+              fixture_path = os.environ.get("DSO_REVIEW_FIXTURE_JSON")
+              if fixture_path:
+                  with open(fixture_path, "r", encoding="utf-8") as fh:
+                      fx = json.load(fh)
+                  head_map = fx.get("head_files") or {}
+                  base_map = fx.get("base_files") or {}
+
+                  def fx_fetch(path: str, which: str) -> str:
+                      return head_map.get(path, "") if which == "head" else base_map.get(path, "")
+
+                  plan_blobs = [(k, v) for k, v in (fx.get("plan_files") or {}).items()]
+                  code, res = run_evaluation(
+                      {
+                          "mode": fx.get("mode", "diff"),
+                          "template_format": fx.get("template_format", "spec0033"),
+                          "enforce": fx.get("enforce", False),
+                          "org": fx.get("org", "dfxmachina"),
+                          "reviewer_team": fx.get("reviewer_team", "dso-reviewers"),
+                          "pr": fx["pr"],
+                          "files": fx.get("files") or [],
+                          "reviews": fx.get("reviews") or [],
+                          "team_members": fx.get("team_members") or [],
+                          "auth_paths": fx.get("auth_paths", ""),
+                          "plan_blobs": plan_blobs,
+                          "fetch_content": fx_fetch,
+                      }
+                  )
+                  print(json.dumps(res, indent=2))
+                  return code
+
+              token = os.environ["GH_TOKEN"]
+              repo = os.environ["REPO"]
+              org = os.environ["ORG"]
+              pr_num = int(os.environ.get("PR_NUMBER_INPUT") or "0") or int(
+                  os.environ.get("EVENT_PR_NUMBER") or "0"
+              )
+              if pr_num <= 0:
+                  print("::error::No pull request number available.")
+                  return 1
+
+              mode = os.environ["MODE"]
+              template_format = os.environ["TEMPLATE_FORMAT"]
+              enforce = os.environ.get("ENFORCE", "false").lower() == "true"
+              reviewer_team = os.environ["REVIEWER_TEAM"]
+              label = os.environ["LABEL"]
+              auth_paths = os.environ.get("AUTH_PATHS", "")
+              plan_blobs = load_plan_blobs(os.environ.get("PLAN_DIR", ""))
+
+              gh = GitHubClient(token)
+              pr, _ = gh.request("GET", f"repos/{repo}/pulls/{pr_num}")
+              if pr.get("state") != "open":
+                  print(f"PR #{pr_num} is {pr.get('state')}; skipping.")
+                  return 0
+
+              head_sha = (pr.get("head") or {}).get("sha") or ""
+              base_sha = (pr.get("base") or {}).get("sha") or ""
+              files = gh.paginate(f"repos/{repo}/pulls/{pr_num}/files")
+              reviews = gh.paginate(f"repos/{repo}/pulls/{pr_num}/reviews")
+              team_resp = gh.paginate(f"orgs/{org}/teams/{reviewer_team}/members")
+              team_members = {m["login"] for m in team_resp if isinstance(m, dict) and m.get("login")}
+
+              content_cache: dict[tuple[str, str], str] = {}
+
+              def api_fetch(path: str, which: str) -> str:
+                  ref = head_sha if which == "head" else base_sha
+                  key = (path, ref)
+                  if key not in content_cache:
+                      content_cache[key] = gh.get_file_content(repo, path, ref)
+                  return content_cache[key]
+
+              code, res = run_evaluation(
+                  {
+                      "mode": mode,
+                      "template_format": template_format,
+                      "enforce": enforce,
+                      "org": org,
+                      "reviewer_team": reviewer_team,
+                      "pr": pr,
+                      "files": files,
+                      "reviews": reviews,
+                      "team_members": team_members,
+                      "auth_paths": auth_paths,
+                      "plan_blobs": plan_blobs,
+                      "fetch_content": api_fetch,
+                  }
+              )
+
+              # Log only matched files, triggers, and resource types/keys (R7).
+              print(f"PR #{pr_num} head={head_sha[:7]} mode={mode} enforce={enforce} flagged={res['flagged']}")
+              for m in res["matches"]:
+                  print(
+                      f"  match: file={m['file']} trigger={m['trigger']} "
+                      f"signal={m['signal']} removal_only={m['removal_only']}"
+                  )
+              if res["template_flagged"]:
+                  print(f"  match: template={res['template']['effective_format']}")
+
+              existing_comments = gh.paginate(f"repos/{repo}/issues/{pr_num}/comments")
+              sticky = next(
+                  (c for c in existing_comments if COMMENT_MARKER in (c.get("body") or "")),
+                  None,
+              )
+
+              if res["flagged"]:
+                  # 1. Label
+                  existing_labels = {lb.get("name") for lb in (pr.get("labels") or [])}
+                  if label and label not in existing_labels:
+                      gh.request("POST", f"repos/{repo}/issues/{pr_num}/labels", {"labels": [label]})
+
+                  # 2. Request team review if not draft, not approved, and not already requested.
+                  requested_teams = {t.get("slug") for t in (pr.get("requested_teams") or [])}
+                  if not pr.get("draft") and not res["approval"]["approved"] and reviewer_team not in requested_teams:
+                      gh.request(
+                          "POST",
+                          f"repos/{repo}/pulls/{pr_num}/requested_reviewers",
+                          {"team_reviewers": [reviewer_team]},
+                      )
+
+                  # 3. Create or update sticky comment.
+                  if sticky:
+                      gh.request("PATCH", f"repos/{repo}/issues/comments/{sticky['id']}", {"body": res["comment"]})
+                  else:
+                      gh.request("POST", f"repos/{repo}/issues/{pr_num}/comments", {"body": res["comment"]})
+              elif sticky:
+                  gh.request("PATCH", f"repos/{repo}/issues/comments/{sticky['id']}", {"body": res["comment"]})
+
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write(res["comment"] + "\n")
+
+              if code != 0:
+                  print(
+                      f"::error::DSO review required: waiting for approval from @{org}/{reviewer_team} "
+                      f"(excluding PR author) on head commit {head_sha[:7]}."
+                  )
+              return code
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          DSO_REVIEW_PYTHON_EOF

@@ -1,0 +1,34 @@
+name: Test shared workflows
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/**"
+      - ".github/pull_request_template.md"
+      - "tests/**"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/**"
+      - ".github/pull_request_template.md"
+      - "tests/**"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run workflow fixture tests
+        run: |
+          set -euo pipefail
+          for t in tests/test-*.sh; do
+            echo "=== Running ${t} ==="
+            bash "${t}"
+          done
