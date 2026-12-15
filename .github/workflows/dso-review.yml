@@ -183,15 +183,6 @@ jobs:
           import urllib.request
           import yaml
 
-
-          class NoAliasSafeLoader(yaml.SafeLoader):
-              def compose_node(self, parent, index):
-                  if isinstance(self.peek_event(), yaml.AliasEvent):
-                      raise yaml.constructor.ConstructorError(
-                          None, None, "YAML aliases are not allowed", self.peek_event().start_mark
-                      )
-                  return super().compose_node(parent, index)
-
           COMMENT_MARKER = "<!-- dso-review-bot -->"
 
           # Explicit resource-policy types (SPEC-0033: never match bare *_policy).
@@ -370,30 +361,20 @@ jobs:
               header_re = re.compile(
                   r'^\s*(resource|data)\s+'
                   r'(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_-]*))\s+'
-                  r'(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_-]*))\s*\{'
+                  r'(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_-]*))\s*$'
               )
               depth = 0
               in_block_comment = False
               heredoc_tag = None
               current = None
+              header_buf: list[str] = []
+              header_start: int | None = None
 
               for idx, line in enumerate(lines, start=1):
                   if heredoc_tag is not None:
                       if line.strip() == heredoc_tag:
                           heredoc_tag = None
                       continue
-
-                  if depth == 0 and not in_block_comment:
-                      header_line = re.sub(r"/\*.*?\*/", " ", line)
-                      hm = header_re.match(header_line)
-                      if hm:
-                          current = {
-                              "kind": hm.group(1),
-                              "type": hm.group(2) or hm.group(3),
-                              "name": hm.group(4) or hm.group(5),
-                              "start": idx,
-                              "end": idx,
-                          }
 
                   i = 0
                   n = len(line)
@@ -405,11 +386,15 @@ jobs:
                       if in_block_comment:
                           if ch == "*" and nxt == "/":
                               in_block_comment = False
+                              if depth == 0:
+                                  header_buf.append(" ")
                               i += 2
                               continue
                           i += 1
                           continue
                       if in_string:
+                          if depth == 0:
+                              header_buf.append(ch)
                           if escaped:
                               escaped = False
                           elif ch == "\\":
@@ -424,10 +409,16 @@ jobs:
                           break
                       if ch == "/" and nxt == "*":
                           in_block_comment = True
+                          if depth == 0:
+                              header_buf.append(" ")
                           i += 2
                           continue
                       if ch == '"':
                           in_string = True
+                          if depth == 0:
+                              if header_start is None:
+                                  header_start = idx
+                              header_buf.append(ch)
                           i += 1
                           continue
                       if ch == "<" and nxt == "<":
@@ -439,14 +430,38 @@ jobs:
                               heredoc_tag = tm.group(1)
                               break
                       if ch == "{":
+                          if depth == 0:
+                              hm = header_re.match("".join(header_buf))
+                              if hm:
+                                  current = {
+                                      "kind": hm.group(1),
+                                      "type": hm.group(2) or hm.group(3),
+                                      "name": hm.group(4) or hm.group(5),
+                                      "start": header_start or idx,
+                                      "end": idx,
+                                  }
+                              header_buf = []
+                              header_start = None
                           depth += 1
                       elif ch == "}":
                           depth = max(0, depth - 1)
-                          if depth == 0 and current is not None:
-                              current["end"] = idx
-                              blocks.append(current)
-                              current = None
+                          if depth == 0:
+                              if current is not None:
+                                  current["end"] = idx
+                                  blocks.append(current)
+                                  current = None
+                              header_buf = []
+                              header_start = None
+                      elif depth == 0:
+                          if not ch.isspace() and header_start is None:
+                              header_start = idx
+                          header_buf.append(ch)
                       i += 1
+
+                  # Outside a block comment, a newline ends any un-opened depth-0 header text.
+                  if depth == 0 and not in_block_comment:
+                      header_buf = []
+                      header_start = None
 
               if current is not None:
                   current["end"] = len(lines)
@@ -554,7 +569,7 @@ jobs:
               if not content.strip():
                   return set()
               try:
-                  doc = yaml.load(content, Loader=NoAliasSafeLoader)
+                  doc = yaml.safe_load(content)
               except Exception:
                   return None
               if doc is None:
@@ -581,14 +596,49 @@ jobs:
               return found
 
 
+          def bounded_canonical(obj, budget: int = 100000) -> str:
+              """Deterministic bounded canonical representation; returns '<oversized>' if budget exceeded."""
+              remaining = [budget]
+              parts: list[str] = []
+
+              def walk(node):
+                  remaining[0] -= 1
+                  if remaining[0] < 0:
+                      raise OverflowError("node budget exceeded")
+                  if isinstance(node, dict):
+                      parts.append("{")
+                      for idx, (k, v) in enumerate(sorted(((str(k), v) for k, v in node.items()), key=lambda kv: kv[0])):
+                          if idx:
+                              parts.append(",")
+                          parts.append(json.dumps(k))
+                          parts.append(":")
+                          walk(v)
+                      parts.append("}")
+                  elif isinstance(node, list):
+                      parts.append("[")
+                      for idx, item in enumerate(node):
+                          if idx:
+                              parts.append(",")
+                          walk(item)
+                      parts.append("]")
+                  else:
+                      parts.append(json.dumps(node, default=str))
+
+              try:
+                  walk(obj)
+              except OverflowError:
+                  return "<oversized>"
+              return "".join(parts)
+
+
           def collect_k8s_rbac_objects(doc) -> list[tuple[str, str]]:
-              """Return list of (kind, canonical_json) for all K8s RBAC objects, recursing into List.items."""
+              """Return list of (kind, bounded_canonical) for all K8s RBAC objects, recursing into List.items."""
               out: list[tuple[str, str]] = []
               if not isinstance(doc, dict):
                   return out
               kind = doc.get("kind")
               if isinstance(kind, str) and kind in K8S_RBAC_KINDS:
-                  out.append((kind, json.dumps(doc, sort_keys=True, default=str)))
+                  out.append((kind, bounded_canonical(doc)))
               items = doc.get("items")
               if isinstance(items, list):
                   for item in items:
@@ -597,11 +647,11 @@ jobs:
 
 
           def parse_k8s_rbac_yaml_objects(content: str) -> list[tuple[str, str]] | None:
-              """Parse multi-doc YAML without aliases; return None on parse error or aliases (Helm/alias fallback)."""
+              """Parse multi-doc YAML with yaml.safe_load_all; return None if YAML cannot be parsed (e.g. Helm)."""
               if not content.strip():
                   return []
               try:
-                  docs = list(yaml.load_all(content, Loader=NoAliasSafeLoader))
+                  docs = list(yaml.safe_load_all(content))
               except Exception:
                   return None
               out: list[tuple[str, str]] = []
@@ -845,18 +895,17 @@ jobs:
                   # 2. SOPS / encrypted secret files (check both new and previous name on renames).
                   if is_sops_path(filename):
                       add_match(filename, "Widens or weakens secret or key control", os.path.basename(filename), file_removal_only)
-                      continue
-                  if prev_filename and is_sops_path(prev_filename):
+                  elif prev_filename and is_sops_path(prev_filename):
                       add_match(prev_filename, "Widens or weakens secret or key control", os.path.basename(prev_filename), file_removal_only)
 
                   # 3. GitHub Actions OIDC permissions via YAML parsing (handles flow maps, quoted keys, write-all, renames).
-                  if is_workflow_path(filename) or (prev_filename and is_workflow_path(prev_filename)):
-                      head_text = "" if (status == "removed" or not is_workflow_path(filename)) else fetch_content(filename, "head")
-                      base_text = "" if (status == "added" or not is_workflow_path(base_path)) else fetch_content(base_path, "base")
+                  head_is_wf = status != "removed" and is_workflow_path(filename)
+                  base_is_wf = status != "added" and is_workflow_path(base_path)
+                  if head_is_wf or base_is_wf:
+                      head_text = fetch_content(filename, "head") if head_is_wf else ""
+                      base_text = fetch_content(base_path, "base") if base_is_wf else ""
                       if head_text is None or base_text is None:
                           add_match(filename, "Manual DSO review required", "content-unavailable", False)
-                          if is_workflow_path(filename):
-                              continue
                       else:
                           head_oidc = extract_workflow_oidc_perms(head_text)
                           base_oidc = extract_workflow_oidc_perms(base_text)
@@ -869,19 +918,17 @@ jobs:
                                   add_match(filename, "Changes authentication", sig, False)
                               for _, sig in sorted(removed_oidc):
                                   if not any(s == sig for _, s in added_oidc):
-                                      add_match(base_path if not is_workflow_path(filename) else filename, "Changes authentication", sig, True)
-                          if is_workflow_path(filename):
-                              continue
+                                      add_match(base_path if not head_is_wf else filename, "Changes authentication", sig, True)
 
-                  # 4. security-monitors/ weakening only (new monitor is not a signal).
-                  moved_out_of_sec_mon = prev_filename.startswith("security-monitors/") and not filename.startswith("security-monitors/")
-                  if filename.startswith("security-monitors/") or prev_filename.startswith("security-monitors/"):
-                      if status == "added" and not prev_filename:
-                          continue
-                      if status == "removed" or moved_out_of_sec_mon:
+                  # 4. security-monitors/ weakening only (new monitor is not a signal for Weakens security tooling).
+                  # Does not short-circuit other matchers, so e.g. a Terraform IAM resource under security-monitors/ still flags.
+                  head_in_sec_mon = status != "removed" and filename.startswith("security-monitors/")
+                  base_in_sec_mon = status != "added" and base_path.startswith("security-monitors/")
+                  if head_in_sec_mon or base_in_sec_mon:
+                      if head_in_sec_mon and not base_in_sec_mon:
+                          pass
+                      elif base_in_sec_mon and not head_in_sec_mon:
                           add_match(base_path, "Weakens security tooling", "security-monitors/removed", True)
-                          if status == "removed":
-                              continue
                       else:
                           if patch:
                               sm_added, sm_removed = parse_patch_lines(patch)
@@ -893,21 +940,22 @@ jobs:
                               base_text = fetch_content(base_path, "base")
                               if head_text is None or base_text is None:
                                   add_match(filename, "Manual DSO review required", "content-unavailable", False)
-                                  continue
-                              sm_added, sm_removed = resolve_changed_lines("", base_text, head_text, status)
-                              added_text = "\n".join(
-                                  ln for idx, ln in enumerate(head_text.splitlines(), start=1) if idx in sm_added
-                              )
+                                  added_text = ""
+                                  sm_added, sm_removed = set(), set()
+                              else:
+                                  sm_added, sm_removed = resolve_changed_lines("", base_text, head_text, status)
+                                  added_text = "\n".join(
+                                      ln for idx, ln in enumerate(head_text.splitlines(), start=1) if idx in sm_added
+                                  )
                           if SECURITY_MONITOR_WEAKEN_RE.search(added_text):
                               add_match(filename, "Weakens security tooling", "security-monitors/weakened", False)
                           elif sm_removed and not sm_added:
                               add_match(filename, "Weakens security tooling", "security-monitors/narrowed", True)
-                          continue
 
                   # 5a. Terraform JSON (*.tf.json): parse resource/data blocks (R5, R11).
-                  if filename.endswith(".tf.json") or prev_filename.endswith(".tf.json"):
-                      head_is_tf_json = status != "removed" and filename.endswith(".tf.json")
-                      base_is_tf_json = status != "added" and base_path.endswith(".tf.json") and not moved_out_of_sec_mon
+                  head_is_tf_json = status != "removed" and filename.endswith(".tf.json")
+                  base_is_tf_json = status != "added" and base_path.endswith(".tf.json")
+                  if head_is_tf_json or base_is_tf_json:
                       head_raw = fetch_content(filename, "head") if head_is_tf_json else ""
                       base_raw = fetch_content(base_path, "base") if base_is_tf_json else ""
                       if head_raw is None or base_raw is None:
@@ -928,21 +976,20 @@ jobs:
                                   removed_only_blk = key not in head_blks
                                   for trig in classify_tf_resource_type(rtype):
                                       add_match(
-                                          base_path if (removed_only_blk and not filename.endswith(".tf.json")) else filename,
+                                          base_path if (removed_only_blk and not head_is_tf_json) else filename,
                                           trig,
                                           f"{kind}.{rtype}",
                                           removed_only_blk,
                                       )
-                      if filename.endswith(".tf.json"):
-                          continue
 
                   # 5b. Terraform HCL (.tf): enclosing resource/data block match (R5, R11).
-                  if filename.endswith(".tf") or prev_filename.endswith(".tf"):
-                      head_is_tf = status != "removed" and filename.endswith(".tf")
-                      base_is_tf = status != "added" and base_path.endswith(".tf") and not moved_out_of_sec_mon
+                  head_is_tf = status != "removed" and filename.endswith(".tf")
+                  base_is_tf = status != "added" and base_path.endswith(".tf")
+                  if head_is_tf or base_is_tf:
                       cross_type_into_tf = head_is_tf and not base_is_tf
+                      cross_type_out_of_tf = base_is_tf and not head_is_tf
                       need_head = head_is_tf and (cross_type_into_tf or not patch or bool(added_lines))
-                      need_base = base_is_tf and (not head_is_tf or not patch or bool(removed_lines))
+                      need_base = base_is_tf and (cross_type_out_of_tf or not patch or bool(removed_lines))
                       head_text = fetch_content(filename, "head") if need_head else ""
                       base_text = fetch_content(base_path, "base") if need_base else ""
                       if (need_head and head_text is None) or (need_base and base_text is None):
@@ -951,7 +998,7 @@ jobs:
                           if cross_type_into_tf:
                               tf_added = set(range(1, len((head_text or "").splitlines()) + 1))
                               tf_removed = set()
-                          elif base_is_tf and not head_is_tf:
+                          elif cross_type_out_of_tf:
                               tf_added = set()
                               tf_removed = set(range(1, len((base_text or "").splitlines()) + 1))
                           else:
@@ -970,14 +1017,12 @@ jobs:
                                       for trig in classify_tf_resource_type(blk["type"]):
                                           sig = f"{blk['kind']}.{blk['type']}"
                                           if (trig, sig) not in matched_in_head:
-                                              add_match(base_path if not filename.endswith(".tf") else filename, trig, sig, True)
-                      if filename.endswith(".tf"):
-                          continue
+                                              add_match(base_path if not head_is_tf else filename, trig, sig, True)
 
                   # 6. Terraform env files (*.tfvars.json): JSON key-path diff (R5, R7).
-                  if filename.endswith(".tfvars.json") or prev_filename.endswith(".tfvars.json"):
-                      head_is_tfvars = status != "removed" and filename.endswith(".tfvars.json")
-                      base_is_tfvars = status != "added" and base_path.endswith(".tfvars.json") and not moved_out_of_sec_mon
+                  head_is_tfvars = status != "removed" and filename.endswith(".tfvars.json")
+                  base_is_tfvars = status != "added" and base_path.endswith(".tfvars.json")
+                  if head_is_tfvars or base_is_tfvars:
                       head_raw = fetch_content(filename, "head") if head_is_tfvars else ""
                       base_raw = fetch_content(base_path, "base") if base_is_tfvars else ""
                       if head_raw is None or base_raw is None:
@@ -991,9 +1036,12 @@ jobs:
                           else:
                               for key_path, change_kind in diff_json_paths(base_obj, head_obj):
                                   for trig in classify_env_key_path(key_path):
-                                      add_match(filename, trig, f"tfvars:{key_path}", change_kind == "removed")
-                      if filename.endswith(".tfvars.json"):
-                          continue
+                                      add_match(
+                                          base_path if (change_kind == "removed" and not head_is_tfvars) else filename,
+                                          trig,
+                                          f"tfvars:{key_path}",
+                                          change_kind == "removed",
+                                      )
 
                   # 7. Kubernetes RBAC manifests (.yaml / .yml outside workflows and SOPS).
                   head_is_k8s = (
@@ -1007,46 +1055,46 @@ jobs:
                       and base_path.endswith((".yaml", ".yml"))
                       and not is_workflow_path(base_path)
                       and not is_sops_path(base_path)
-                      and not moved_out_of_sec_mon
                   )
                   if head_is_k8s or base_is_k8s:
                       head_text = fetch_content(filename, "head") if head_is_k8s else ""
                       base_text = fetch_content(base_path, "base") if base_is_k8s else ""
                       if (head_is_k8s and head_text is None) or (base_is_k8s and base_text is None):
                           add_match(filename, "Manual DSO review required", "content-unavailable", False)
-                          continue
-                      head_rbac = parse_k8s_rbac_yaml_objects(head_text or "")
-                      base_rbac = parse_k8s_rbac_yaml_objects(base_text or "")
-                      if head_rbac is not None and base_rbac is not None:
-                          head_set = set(head_rbac)
-                          base_set = set(base_rbac)
-                          added_kinds: set[str] = set()
-                          for kind, _ in sorted(head_set - base_set):
-                              added_kinds.add(kind)
-                              add_match(filename, "Widens access", f"k8s:{kind}", False)
-                          for kind, _ in sorted(base_set - head_set):
-                              if kind not in added_kinds:
-                                  add_match(base_path if not head_is_k8s else filename, "Widens access", f"k8s:{kind}", True)
                       else:
-                          # Helm template or YAML alias fallback: strict zero-indent top-level `kind:` line match.
-                          if head_is_k8s and not base_is_k8s:
-                              k8s_added = set(range(1, len((head_text or "").splitlines()) + 1))
-                              k8s_removed = set()
-                          elif base_is_k8s and not head_is_k8s:
-                              k8s_added = set()
-                              k8s_removed = set(range(1, len((base_text or "").splitlines()) + 1))
-                          else:
-                              k8s_added, k8s_removed = resolve_changed_lines(patch, base_text or "", head_text or "", status)
-                          matched_rbac: set[str] = set()
-                          if head_text and k8s_added:
-                              for start, end, kind in parse_k8s_rbac_docs_fallback(head_text):
-                                  if any(start <= ln <= end for ln in k8s_added):
-                                      matched_rbac.add(kind)
+                          head_rbac = parse_k8s_rbac_yaml_objects(head_text or "")
+                          base_rbac = parse_k8s_rbac_yaml_objects(base_text or "")
+                          if head_rbac is not None and base_rbac is not None:
+                              head_set = set(head_rbac)
+                              base_set = set(base_rbac)
+                              added_kinds: set[str] = set()
+                              for kind, canon in sorted(head_set):
+                                  if canon == "<oversized>" or (kind, canon) not in base_set:
+                                      added_kinds.add(kind)
                                       add_match(filename, "Widens access", f"k8s:{kind}", False)
-                          if base_text and k8s_removed:
-                              for start, end, kind in parse_k8s_rbac_docs_fallback(base_text):
-                                  if any(start <= ln <= end for ln in k8s_removed) and kind not in matched_rbac:
+                              for kind, canon in sorted(base_set):
+                                  if kind not in added_kinds and (canon == "<oversized>" or (kind, canon) not in head_set):
                                       add_match(base_path if not head_is_k8s else filename, "Widens access", f"k8s:{kind}", True)
+                          else:
+                              # Helm template fallback: strict zero-indent top-level `kind:` line match.
+                              if head_is_k8s and not base_is_k8s:
+                                  k8s_added = set(range(1, len((head_text or "").splitlines()) + 1))
+                                  k8s_removed = set()
+                              elif base_is_k8s and not head_is_k8s:
+                                  k8s_added = set()
+                                  k8s_removed = set(range(1, len((base_text or "").splitlines()) + 1))
+                              else:
+                                  k8s_added, k8s_removed = resolve_changed_lines(patch, base_text or "", head_text or "", status)
+                              matched_rbac: set[str] = set()
+                              if head_text and k8s_added:
+                                  for start, end, kind in parse_k8s_rbac_docs_fallback(head_text):
+                                      if any(start <= ln <= end for ln in k8s_added):
+                                          matched_rbac.add(kind)
+                                          add_match(filename, "Widens access", f"k8s:{kind}", False)
+                              if base_text and k8s_removed:
+                                  for start, end, kind in parse_k8s_rbac_docs_fallback(base_text):
+                                      if any(start <= ln <= end for ln in k8s_removed) and kind not in matched_rbac:
+                                          add_match(base_path if not head_is_k8s else filename, "Widens access", f"k8s:{kind}", True)
 
               # 8. Optional Terraform plan artifact matching (R22).
               for plan_name, plan_text in plan_blobs:

@@ -762,7 +762,7 @@ assert ("m/arr.tf.json", "resource.aws_iam_user") in sigs
 assert ("m/dup.tf.json", "unparseable-tf-json") in sigs
 assert ("m/comment.tf", "resource.aws_iam_user") in sigs
 
-# 14b. Cross-type renames: workflow->k8s, tf.json->tf, security-monitors->tf.
+# 14b. Cross-type renames: both old-side removal-only AND new-side matches run independently.
 rc, res = run_case(
     "cross_type_renames",
     {
@@ -772,29 +772,32 @@ rc, res = run_case(
         "files": [
             {"filename": "k8s/x.yaml", "previous_filename": ".github/workflows/x.yml", "status": "renamed"},
             {"filename": "m/x.tf", "previous_filename": "m/x.tf.json", "status": "renamed"},
-            {"filename": "m/iam.tf", "previous_filename": "security-monitors/iam.tf", "status": "renamed"},
+            {"filename": ".github/workflows/ci.yml", "previous_filename": "m/old_role.tf", "status": "renamed"},
+            {"filename": "security-monitors/iam.tf", "status": "added"},
         ],
         "base_files": {
             ".github/workflows/x.yml": "name: x\non: push\njobs: {}\n",
             "m/x.tf.json": json.dumps({"resource": {"null_resource": {"n": {}}}}),
-            "security-monitors/iam.tf": 'resource "aws_iam_user" "x" {\n  name = "x"\n}\n',
+            "m/old_role.tf": 'resource "aws_iam_role" "r" {\n  name = "r"\n}\n',
         },
         "head_files": {
             "k8s/x.yaml": "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: x\n",
             "m/x.tf": 'resource "aws_iam_user" "x" {\n  name = "x"\n}\n',
-            "m/iam.tf": 'resource "aws_iam_user" "x" {\n  name = "x"\n}\n',
+            ".github/workflows/ci.yml": "permissions:\n  id-token: write\njobs: {}\n",
+            "security-monitors/iam.tf": 'resource "aws_iam_role" "sm" {\n  name = "sm"\n}\n',
         },
         "team_members": TEAM,
     },
 )
-sigs = {(m["file"], m["signal"]) for m in res["matches"]}
-assert ("k8s/x.yaml", "k8s:ClusterRoleBinding") in sigs
-assert ("m/x.tf", "resource.aws_iam_user") in sigs
-assert ("m/iam.tf", "resource.aws_iam_user") in sigs
-assert ("security-monitors/iam.tf", "security-monitors/removed") in sigs
+sigs = {(m["file"], m["signal"], m["removal_only"]) for m in res["matches"]}
+assert ("k8s/x.yaml", "k8s:ClusterRoleBinding", False) in sigs
+assert ("m/x.tf", "resource.aws_iam_user", False) in sigs
+assert (".github/workflows/ci.yml", "id-token: write", False) in sigs
+assert ("m/old_role.tf", "resource.aws_iam_role", True) in sigs
+assert ("security-monitors/iam.tf", "resource.aws_iam_role", False) in sigs
 assert res["removal_only"] is False
 
-# 14c. YAML alias bomb (9 levels x 9 aliases) completes fast via fallback and flags k8s:Role.
+# 14c. YAML alias bomb (9 levels x 9 aliases) completes fast via node budget and flags k8s:Role.
 bomb_lines = [
     "apiVersion: rbac.authorization.k8s.io/v1",
     "kind: Role",
@@ -819,7 +822,83 @@ rc, res = run_case(
 )
 assert res["flagged"] is True
 assert any(m["signal"] == "k8s:Role" for m in res["matches"])
-print("PASS: re-review hardening (tf.json array/dup-key, HCL comment, cross-type renames, YAML alias bomb)")
+
+# 14d. K8s YAML aliases with List wrapper, quoted "kind", and flow-style doc are all flagged.
+rc, res = run_case(
+    "k8s_alias_forms",
+    {
+        "mode": "diff",
+        "enforce": False,
+        "pr": base_pr(),
+        "files": [
+            {"filename": "k8s/list_alias.yaml", "status": "added"},
+            {"filename": "k8s/quoted_alias.yaml", "status": "added"},
+            {"filename": "k8s/flow_alias.yaml", "status": "added"},
+        ],
+        "head_files": {
+            "k8s/list_alias.yaml": (
+                "apiVersion: v1\nkind: List\nitems:\n"
+                "  - apiVersion: rbac.authorization.k8s.io/v1\n"
+                "    kind: ClusterRoleBinding\n"
+                "    metadata: { name: &n crb, labels: { app: *n } }\n"
+            ),
+            "k8s/quoted_alias.yaml": (
+                'apiVersion: rbac.authorization.k8s.io/v1\n'
+                '"kind": ClusterRoleBinding\n'
+                'metadata: { name: &n crb, labels: { app: *n } }\n'
+            ),
+            "k8s/flow_alias.yaml": (
+                "{apiVersion: rbac.authorization.k8s.io/v1, kind: ClusterRoleBinding, "
+                "metadata: {name: &n crb, labels: {app: *n}}}\n"
+            ),
+        },
+        "team_members": TEAM,
+    },
+)
+matched_k8s = {m["file"] for m in res["matches"] if m["signal"] == "k8s:ClusterRoleBinding"}
+assert matched_k8s == {"k8s/list_alias.yaml", "k8s/quoted_alias.yaml", "k8s/flow_alias.yaml"}
+
+# 14e. Multi-line block comments in HCL headers.
+rc, res = run_case(
+    "hcl_multiline_header_comments",
+    {
+        "mode": "diff",
+        "enforce": False,
+        "pr": base_pr(),
+        "files": [
+            {"filename": "m/mid.tf", "status": "added"},
+            {"filename": "m/lead.tf", "status": "added"},
+        ],
+        "head_files": {
+            "m/mid.tf": 'resource /* a\n b */ "aws_iam_user" "x" {\n  name = "x"\n}\n',
+            "m/lead.tf": '/* a\n b */ resource "aws_iam_user" "x" {\n  name = "x"\n}\n',
+        },
+        "team_members": TEAM,
+    },
+)
+matched_tf = {m["file"] for m in res["matches"] if m["signal"] == "resource.aws_iam_user"}
+assert matched_tf == {"m/mid.tf", "m/lead.tf"}
+
+# 14f. Workflow using YAML anchors without id-token: write is NOT flagged.
+rc, res = run_case(
+    "workflow_yaml_anchors_clean",
+    {
+        "mode": "diff",
+        "enforce": True,
+        "pr": base_pr(),
+        "files": [{"filename": ".github/workflows/ci.yml", "status": "added"}],
+        "head_files": {
+            ".github/workflows/ci.yml": (
+                "name: ci\non: push\nx-env: &e\n  FOO: bar\n"
+                "permissions:\n  contents: read\n"
+                "jobs:\n  build:\n    runs-on: ubuntu-latest\n    env: *e\n    steps: []\n"
+            )
+        },
+        "team_members": TEAM,
+    },
+)
+assert rc == 0 and res["flagged"] is False
+print("PASS: re-review hardening (tf.json array/dup-key, HCL multiline comments, cross-type renames, YAML aliases & bomb)")
 
 print("ALL DSO REVIEW TESTS PASSED")
 PYEOF
