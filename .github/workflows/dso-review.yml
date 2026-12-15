@@ -266,7 +266,7 @@ jobs:
           )
 
           SECURITY_MONITOR_WEAKEN_RE = re.compile(
-              r"\b(enabled\s*[:=]\s*false|disabled\s*[:=]\s*true|mute|muted|"
+              r"\b((enabled|enable)\s*[:=]\s*false|disabled\s*[:=]\s*true|mute|muted|"
               r"silence|silenced|downtime|suppress|suppressed|no_data_timeframe|"
               r"notify_no_data\s*[:=]\s*false)\b",
               re.IGNORECASE,
@@ -596,9 +596,8 @@ jobs:
               return found
 
 
-          def bounded_canonical(obj, budget: int = 100000) -> str:
-              """Deterministic bounded canonical representation; returns '<oversized>' if budget exceeded."""
-              remaining = [budget]
+          def bounded_canonical(obj, remaining: list[int], active_ids: set[int]) -> str:
+              """Deterministic bounded canonical representation using a shared per-document budget and cycle guard."""
               parts: list[str] = []
 
               def walk(node):
@@ -606,43 +605,71 @@ jobs:
                   if remaining[0] < 0:
                       raise OverflowError("node budget exceeded")
                   if isinstance(node, dict):
-                      parts.append("{")
-                      for idx, (k, v) in enumerate(sorted(((str(k), v) for k, v in node.items()), key=lambda kv: kv[0])):
-                          if idx:
-                              parts.append(",")
-                          parts.append(json.dumps(k))
-                          parts.append(":")
-                          walk(v)
-                      parts.append("}")
+                      nid = id(node)
+                      if nid in active_ids:
+                          raise OverflowError("recursive YAML alias cycle")
+                      active_ids.add(nid)
+                      try:
+                          parts.append("{")
+                          for idx, (k, v) in enumerate(sorted(((str(k), v) for k, v in node.items()), key=lambda kv: kv[0])):
+                              if idx:
+                                  parts.append(",")
+                              parts.append(json.dumps(k))
+                              parts.append(":")
+                              walk(v)
+                          parts.append("}")
+                      finally:
+                          active_ids.discard(nid)
                   elif isinstance(node, list):
-                      parts.append("[")
-                      for idx, item in enumerate(node):
-                          if idx:
-                              parts.append(",")
-                          walk(item)
-                      parts.append("]")
+                      nid = id(node)
+                      if nid in active_ids:
+                          raise OverflowError("recursive YAML alias cycle")
+                      active_ids.add(nid)
+                      try:
+                          parts.append("[")
+                          for idx, item in enumerate(node):
+                              if idx:
+                                  parts.append(",")
+                              walk(item)
+                          parts.append("]")
+                      finally:
+                          active_ids.discard(nid)
                   else:
                       parts.append(json.dumps(node, default=str))
 
-              try:
-                  walk(obj)
-              except OverflowError:
-                  return "<oversized>"
+              walk(obj)
               return "".join(parts)
 
 
-          def collect_k8s_rbac_objects(doc) -> list[tuple[str, str]]:
-              """Return list of (kind, bounded_canonical) for all K8s RBAC objects, recursing into List.items."""
+          def collect_k8s_rbac_objects(doc, remaining: list[int], active_ids: set[int]) -> list[tuple[str, str]]:
+              """Return list of (kind, bounded_canonical) using a shared budget and cycle guard across List.items."""
               out: list[tuple[str, str]] = []
+              remaining[0] -= 1
+              if remaining[0] < 0:
+                  raise OverflowError("node budget exceeded")
               if not isinstance(doc, dict):
                   return out
+              did = id(doc)
+              if did in active_ids:
+                  raise OverflowError("recursive YAML alias cycle")
               kind = doc.get("kind")
               if isinstance(kind, str) and kind in K8S_RBAC_KINDS:
-                  out.append((kind, bounded_canonical(doc)))
-              items = doc.get("items")
-              if isinstance(items, list):
-                  for item in items:
-                      out.extend(collect_k8s_rbac_objects(item))
+                  out.append((kind, bounded_canonical(doc, remaining, active_ids)))
+              active_ids.add(did)
+              try:
+                  items = doc.get("items")
+                  if isinstance(items, list):
+                      iid = id(items)
+                      if iid in active_ids:
+                          raise OverflowError("recursive YAML alias cycle")
+                      active_ids.add(iid)
+                      try:
+                          for item in items:
+                              out.extend(collect_k8s_rbac_objects(item, remaining, active_ids))
+                      finally:
+                          active_ids.discard(iid)
+              finally:
+                  active_ids.discard(did)
               return out
 
 
@@ -656,7 +683,12 @@ jobs:
                   return None
               out: list[tuple[str, str]] = []
               for doc in docs:
-                  out.extend(collect_k8s_rbac_objects(doc))
+                  remaining = [100000]
+                  active_ids: set[int] = set()
+                  try:
+                      out.extend(collect_k8s_rbac_objects(doc, remaining, active_ids))
+                  except (OverflowError, RecursionError):
+                      out.append(("<k8s-yaml>", "<oversized>"))
               return out
 
 
@@ -974,7 +1006,10 @@ jobs:
                                   if head_blks.get(key) == base_blks.get(key):
                                       continue
                                   removed_only_blk = key not in head_blks
+                                  is_new_in_sec_mon = head_in_sec_mon and (key not in base_blks)
                                   for trig in classify_tf_resource_type(rtype):
+                                      if is_new_in_sec_mon and trig == "Weakens security tooling":
+                                          continue
                                       add_match(
                                           base_path if (removed_only_blk and not head_is_tf_json) else filename,
                                           trig,
@@ -989,7 +1024,7 @@ jobs:
                       cross_type_into_tf = head_is_tf and not base_is_tf
                       cross_type_out_of_tf = base_is_tf and not head_is_tf
                       need_head = head_is_tf and (cross_type_into_tf or not patch or bool(added_lines))
-                      need_base = base_is_tf and (cross_type_out_of_tf or not patch or bool(removed_lines))
+                      need_base = base_is_tf and (cross_type_out_of_tf or head_in_sec_mon or not patch or bool(removed_lines))
                       head_text = fetch_content(filename, "head") if need_head else ""
                       base_text = fetch_content(base_path, "base") if need_base else ""
                       if (need_head and head_text is None) or (need_base and base_text is None):
@@ -1003,16 +1038,23 @@ jobs:
                               tf_removed = set(range(1, len((base_text or "").splitlines()) + 1))
                           else:
                               tf_added, tf_removed = resolve_changed_lines(patch, base_text or "", head_text or "", status)
+                          base_blocks = parse_hcl_top_blocks(base_text) if base_text else []
+                          base_block_keys = {(b["kind"], b["type"], b["name"]) for b in base_blocks}
                           matched_in_head: set[tuple[str, str]] = set()
                           if head_text and tf_added:
                               for blk in parse_hcl_top_blocks(head_text):
                                   if any(blk["start"] <= ln <= blk["end"] for ln in tf_added):
+                                      is_new_in_sec_mon = head_in_sec_mon and (
+                                          (blk["kind"], blk["type"], blk["name"]) not in base_block_keys
+                                      )
                                       for trig in classify_tf_resource_type(blk["type"]):
+                                          if is_new_in_sec_mon and trig == "Weakens security tooling":
+                                              continue
                                           sig = f"{blk['kind']}.{blk['type']}"
                                           matched_in_head.add((trig, sig))
                                           add_match(filename, trig, sig, False)
                           if base_text and tf_removed:
-                              for blk in parse_hcl_top_blocks(base_text):
+                              for blk in base_blocks:
                                   if any(blk["start"] <= ln <= blk["end"] for ln in tf_removed):
                                       for trig in classify_tf_resource_type(blk["type"]):
                                           sig = f"{blk['kind']}.{blk['type']}"
@@ -1071,10 +1113,17 @@ jobs:
                               for kind, canon in sorted(head_set):
                                   if canon == "<oversized>" or (kind, canon) not in base_set:
                                       added_kinds.add(kind)
-                                      add_match(filename, "Widens access", f"k8s:{kind}", False)
+                                      if kind == "<k8s-yaml>":
+                                          add_match(filename, "Manual DSO review required", "k8s:oversized-or-cyclic-yaml", False)
+                                      else:
+                                          add_match(filename, "Widens access", f"k8s:{kind}", False)
                               for kind, canon in sorted(base_set):
                                   if kind not in added_kinds and (canon == "<oversized>" or (kind, canon) not in head_set):
-                                      add_match(base_path if not head_is_k8s else filename, "Widens access", f"k8s:{kind}", True)
+                                      target = base_path if not head_is_k8s else filename
+                                      if kind == "<k8s-yaml>":
+                                          add_match(target, "Manual DSO review required", "k8s:oversized-or-cyclic-yaml", True)
+                                      else:
+                                          add_match(target, "Widens access", f"k8s:{kind}", True)
                           else:
                               # Helm template fallback: strict zero-indent top-level `kind:` line match.
                               if head_is_k8s and not base_is_k8s:

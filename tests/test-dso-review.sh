@@ -821,7 +821,89 @@ rc, res = run_case(
     },
 )
 assert res["flagged"] is True
-assert any(m["signal"] == "k8s:Role" for m in res["matches"])
+assert any(m["signal"] in ("k8s:Role", "k8s:oversized-or-cyclic-yaml") for m in res["matches"])
+
+# 14c-2. List-of-List alias bomb, both recursive-alias forms, and IAM file beside recursive-alias file.
+list_bomb_lines = [
+    "apiVersion: v1",
+    "kind: List",
+    "x-l0: &l0 {apiVersion: rbac.authorization.k8s.io/v1, kind: Role, metadata: {name: r}}",
+]
+for lvl in range(1, 10):
+    prev = f"*l{lvl - 1}"
+    list_bomb_lines.append(f"x-l{lvl}: &l{lvl} {{kind: List, items: [{', '.join([prev] * 9)}]}}")
+list_bomb_lines.append("items: [*l9]")
+
+rec_role = (
+    "apiVersion: rbac.authorization.k8s.io/v1\n"
+    "kind: ClusterRole\n"
+    "metadata:\n  name: rec\n"
+    "rules: &r\n  - apiGroups: ['']\n    x: *r\n"
+)
+rec_list = (
+    "apiVersion: v1\n"
+    "kind: List\n"
+    "items: &i\n  - kind: List\n    items: *i\n"
+)
+rc, res = run_case(
+    "k8s_list_bomb_and_recursive_aliases",
+    {
+        "mode": "diff",
+        "enforce": False,
+        "pr": base_pr(),
+        "files": [
+            {"filename": "k8s/list_bomb.yaml", "status": "added"},
+            {"filename": "k8s/rec_role.yaml", "status": "added"},
+            {"filename": "k8s/rec_list.yaml", "status": "added"},
+            {"filename": "m/iam.tf", "status": "added"},
+        ],
+        "head_files": {
+            "k8s/list_bomb.yaml": "\n".join(list_bomb_lines) + "\n",
+            "k8s/rec_role.yaml": rec_role,
+            "k8s/rec_list.yaml": rec_list,
+            "m/iam.tf": 'resource "aws_iam_role" "admin" {\n  name = "admin"\n}\n',
+        },
+        "team_members": TEAM,
+    },
+)
+matched_files = {m["file"] for m in res["matches"]}
+assert {"k8s/list_bomb.yaml", "k8s/rec_role.yaml", "k8s/rec_list.yaml", "m/iam.tf"}.issubset(matched_files)
+assert any(m["file"] == "m/iam.tf" and m["signal"] == "resource.aws_iam_role" for m in res["matches"])
+
+# 14c-3. security-monitors/ new GuardDuty detector not flagged; enable = false flagged.
+rc, res = run_case(
+    "sec_mon_new_gd_not_flagged",
+    {
+        "mode": "diff",
+        "enforce": True,
+        "pr": base_pr(),
+        "files": [{"filename": "security-monitors/gd.tf", "status": "added"}],
+        "head_files": {"security-monitors/gd.tf": 'resource "aws_guardduty_detector" "d" {\n  enable = true\n}\n'},
+        "team_members": TEAM,
+    },
+)
+assert rc == 0 and res["flagged"] is False
+
+rc, res = run_case(
+    "sec_mon_gd_disable_flagged",
+    {
+        "mode": "diff",
+        "enforce": False,
+        "pr": base_pr(),
+        "files": [
+            {
+                "filename": "security-monitors/gd.tf",
+                "status": "modified",
+                "patch": "@@ -1,3 +1,3 @@\n resource \"aws_guardduty_detector\" \"d\" {\n-  enable = true\n+  enable = false\n }\n",
+            }
+        ],
+        "base_files": {"security-monitors/gd.tf": 'resource "aws_guardduty_detector" "d" {\n  enable = true\n}\n'},
+        "head_files": {"security-monitors/gd.tf": 'resource "aws_guardduty_detector" "d" {\n  enable = false\n}\n'},
+        "team_members": TEAM,
+    },
+)
+assert res["flagged"] is True
+assert any(m["trigger"] == "Weakens security tooling" for m in res["matches"])
 
 # 14d. K8s YAML aliases with List wrapper, quoted "kind", and flow-style doc are all flagged.
 rc, res = run_case(
